@@ -15,6 +15,27 @@ The camera and 209 HUD archive corrections are prepared for 4:3 or 239:110.
 The 4:3 preparation supports the guarded live path below. The separate 239:110
 phone preparation retains its matching composition during live changes.
 
+## Picture above the controls
+
+Ported from nxnative e2fadf22 (`dm/host/dm_split_layout.h`): a portrait scene,
+or an iPhone Duo half folded over a horizontal fold (the division region UIKit
+reports through `UIHingeInteraction`, iOS 27.1), puts the picture in the upper
+area and every touch control, the gear and the right-stick area in the lower
+one. Landscape keeps the controls over a full-screen picture. On a Duo in
+portrait only the top safe-area inset applies. The live camera/HUD follows the
+upper area's own aspect (about 1.47:1 for a half-folded Duo's 669x455.5-point
+upper area) without a restart; an aspect outside 1:1 through 16:9 fits the
+prepared 4:3 picture inside it. The FPS control sits at the picture's top-left.
+A changed arrangement releases held touches, as other layout changes do. The
+iPhone keys stay landscape-only; `UIRequiresFullScreen` is gone and the iPad
+takes all four orientations, as in the upstream commit.
+
+In the landscape overlay the top row (ZL / L, ZR / R, L3 / R3) keeps only the
+top and bottom safe-area insets. The side insets (the Duo's system sidebar, the
+Dynamic Island) no longer push the right shoulders inward. `t_split_layout.c`,
+`t_touch_controls.c` and the scene-resize fixture cover the geometry; physical
+fold behaviour still needs a device check.
+
 ## Paired live Duo support
 
 The `ipad` and `duo` build presets enable exact Odyssey 1.4.1 live camera/HUD

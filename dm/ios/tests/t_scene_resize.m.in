@@ -5,6 +5,7 @@
 #import <dispatch/dispatch.h>
 #include <assert.h>
 #include "dm_display_geometry.h"
+#include "dm_split_layout.h"
 #define DM_GAME_DISPLAY_ASPECT (4.0/3.0)
 static int auditLiveDisplay;
 static double auditRequestedAspect;
@@ -19,6 +20,7 @@ static double dm_odyssey_display_scene_aspect(void) {
     return auditLiveDisplay && auditRequestedAspect>0 ? auditRequestedAspect : DM_GAME_DISPLAY_ASPECT;
 }
 typedef struct { CGFloat top,left,bottom,right; } UIEdgeInsets;
+static UIEdgeInsets UIEdgeInsetsMake(CGFloat top,CGFloat left,CGFloat bottom,CGFloat right) { return (UIEdgeInsets){top,left,bottom,right}; }
 @interface CATransaction : NSObject
 + (void)begin;
 + (void)setDisableActions:(BOOL)disabled;
@@ -95,6 +97,7 @@ static id MTLCreateSystemDefaultDevice(void) { return nil; }
 - (void)layoutSubviews {}
 - (void)didMoveToWindow {}
 - (void)setNeedsLayout { self.layoutRequests++; }
+- (void)updateConstraints {}
 @end
 @interface UIViewController : NSObject
 @property(strong) UIView *view;
@@ -115,6 +118,12 @@ static unsigned touchResets,historyResets,physicalPads=1,feedbackFocus=1;
 - (void)suspendPads { physicalPads=0;feedbackFocus=0; }
 @end
 static Pad *g_view;
+static dm_split_layout arranged;static unsigned arrangements,layoutLogs;
+static void dm_gamepad_arrange(UIView *view,dm_split_layout layout) { assert(view==g_view);arranged=layout;arrangements++; }
+static void front_ios_layout_log(dm_split_layout layout,NSInteger hinge,BOOL partiallyOpen,NSString *regions,CGRect game) {
+    (void)layout;(void)hinge;(void)partiallyOpen;(void)regions;(void)game;layoutLogs++;
+}
+static CGRect auditDivision;
 /* TOUCH_GEOMETRY_HOOK */
 void mtl_present_geometry_changed(void) { historyResets++; }
 @interface DmFPSOverlay : NSObject
@@ -129,11 +138,13 @@ void mtl_present_geometry_changed(void) { historyResets++; }
 /* GAME_VIEW */
 /* ROOT_INTERFACE */
 @implementation DmRootVC
+- (CGRect)divisionInBounds:(CGRect)b { (void)b; return auditDivision; }
 /* ROOT_LAYOUT */
 /* ROOT_SAFE_AREA */
 @end
 
 int main(void) { @autoreleasepool {
+    auditDivision=CGRectNull;
     UIScreen *screen=[UIScreen new]; screen.nativeScale=3;screen.scale=3;
     UIWindow *window=[UIWindow new];window.screen=screen;
     DmRootVC *root=[DmRootVC new];root.view=[[UIView alloc] initWithFrame:CGRectMake(0,0,678,466)];root.view.window=window;
@@ -145,14 +156,20 @@ int main(void) { @autoreleasepool {
         root.view.bounds=CGRectMake(0,0,bounds[i].width,bounds[i].height);
         root.view.safeAreaInsets=(UIEdgeInsets){9,20,7,22};
         [root viewDidLayoutSubviews];[root.game layoutSubviews];
-        dm_display_geometry fit=dm_display_make(bounds[i].width,bounds[i].height,3,4.0/3);
+        // Landscape: the overlay over the whole view. Portrait: the picture in the upper safe area, the controls below
+        BOOL portrait=bounds[i].height>bounds[i].width;
+        dm_split_layout expect=dm_split_make(bounds[i].width,bounds[i].height,(dm_split_insets){9,20,7,22},0,0,0,(dm_display_rect){0,0,0,0});
+        assert(expect.separated==portrait && dm_split_equal(arranged,expect));
+        dm_display_rect area=expect.picture;
+        dm_display_geometry fit=dm_display_make(area.width,area.height,3,4.0/3);
         assert(fabs(root.game.frame.size.width/root.game.frame.size.height-4.0/3)<1e-9);
-        assert(root.game.frame.origin.x==fit.picture.x && root.game.frame.origin.y==fit.picture.y);
+        assert(root.game.frame.origin.x==area.x+fit.picture.x && root.game.frame.origin.y==area.y+fit.picture.y);
         assert(CGSizeEqualToSize(root.game.layer.drawableSize,CGSizeMake(fit.pixel_width,fit.pixel_height)));
         assert(root.game.layer.contentsScale==3);
         assert(CGRectEqualToRect(root.pad.frame,root.view.bounds));
-        assert(CGRectEqualToRect(root.fps.placedBounds,root.view.bounds));
-        assert(root.fps.placedInsets.left==20 && root.fps.placedInsets.right==22);
+        assert(CGRectEqualToRect(root.fps.placedBounds,CGRectMake(area.x,area.y,area.width,area.height)));
+        if (portrait) assert(root.fps.placedInsets.left==0 && root.fps.placedInsets.top==0 && root.game.frame.origin.y+root.game.frame.size.height<=bounds[i].height/2);
+        else assert(CGRectEqualToRect(root.fps.placedBounds,root.view.bounds) && root.fps.placedInsets.left==20 && root.fps.placedInsets.right==22);
         assert(touchResets==++transitions && historyResets==transitions);
         [root viewDidLayoutSubviews];[root.game layoutSubviews];
         assert(historyResets==transitions && touchResets==transitions);
@@ -188,5 +205,32 @@ int main(void) { @autoreleasepool {
     }
     assert(physicalPads==1 && feedbackFocus==1);
     puts("PASS: 40 paired full-screen frontend transitions without margins");
+    // A half-folded iPhone Duo (the division region and hinge status a physical Duo reported) alternating with the
+    // unfolded landscape inner display: the live picture fills the upper area, the controls take the lower one,
+    // and each change releases touches only.
+    root.view.safeAreaInsets=(UIEdgeInsets){0,0,0,0};
+    unsigned before=touchResets,splits=0;
+    for (unsigned i=0;i<20;i++) {
+        BOOL folded=!(i&1);
+        root.hingeStatus=folded ? 3 : 2; root.partiallyOpen=folded;
+        auditDivision=folded ? CGRectMake(0,455.5,669,40) : CGRectMake(455.5,0,40,669);
+        CGSize size=folded ? (CGSize){669,951} : (CGSize){951,669};
+        root.view.bounds=(CGRect){CGPointZero,size};[root viewDidLayoutSubviews];[root.game layoutSubviews];
+        assert(arranged.separated==folded);
+        if (folded) {
+            splits++;
+            assert(CGRectEqualToRect(root.game.frame,CGRectMake(0,0,669,455.5)));
+            assert(CGSizeEqualToSize(root.game.layer.drawableSize,CGSizeMake(669*2,911)));
+            assert(arranged.controls.y==495.5 && arranged.controls.height==455.5 && arranged.controls.width==669);
+            assert(CGRectEqualToRect(root.fps.placedBounds,root.game.frame));
+            assert(fabs(auditRequestedAspect-669/455.5)<1e-12);
+        } else {
+            assert(CGRectEqualToRect(root.game.frame,root.view.bounds));
+            assert(CGRectEqualToRect(root.fps.placedBounds,root.view.bounds));
+        }
+        assert(CGRectEqualToRect(root.pad.frame,root.view.bounds));
+    }
+    assert(touchResets==before+20 && splits==10 && physicalPads==1 && feedbackFocus==1 && layoutLogs>=arrangements);
+    puts("PASS: 20 half-folded Duo split and unfolded overlay frontend transitions");
     return 0;
 } }

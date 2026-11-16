@@ -10,6 +10,11 @@
 //   Touches no control takes (in 3D, those outside the right third) go to the game's touch screen (pushGame; Super Mario Galaxy's pointer in handheld mode).
 //   Gameplay drawings hide with a controller; the gear remains available and
 //   consumes its own touches. Physical buttons remain mapped by position.
+//   front_ios.m arranges the pad (dm_gamepad_arrange, dm_split_layout.h): in the
+//   overlay every control sits over the full-screen picture; in the split (portrait,
+//   or a half-folded Duo with a horizontal fold) every control, the gear and the
+//   right-stick area sit in the lower controls rectangle and a touch on the picture
+//   above goes to the game's touch screen. A new arrangement releases held touches.
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
 #import <CoreText/CoreText.h>
@@ -20,6 +25,7 @@
 #include "game_profile.h"
 #include "dm_touch_controls.h"
 #include "dm_display_geometry.h"
+#include "dm_split_layout.h"
 #include "odyssey_display.h"
 #import "DmGearTouch.h"
 #import "DmControllerFeedback.h"
@@ -95,6 +101,7 @@ static void settings_report(NSString *reason) {
     CALayer *_controls;                            // holds every control layer: hidden while a physical controller is connected (the view itself stays, for game touches)
     BOOL _padOff;                                  // a physical controller is connected: every touch goes to the game
     UITouch *_game[16];                            // touches on the game's touch screen by finger slot
+    dm_split_layout _layout;                       // front_ios.m's picture / controls rectangles (invalid until arranged)
 }
 
 static UIColor *k_idle, *k_on, *k_line, *k_ringFill, *k_text, *k_textOn;
@@ -178,7 +185,19 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   
 - (BOOL)openSettingsAccessibility:(UIAccessibilityCustomAction *)action { (void)action; [self openSettings]; return YES; }
 
 // ---- Layout (points; computed inside the safe area) ----
+static CGRect displayRect(dm_display_rect r) { return CGRectMake(r.x,r.y,r.width,r.height); }
+- (void)arrange:(dm_split_layout)layout {
+    if (dm_split_equal(_layout,layout)) return;
+    [self reset];   // a finger held across a fold, unfold or rotation must not leave a key or game touch stuck
+    _layout=layout;
+    [self setNeedsLayout];
+}
+- (CGRect)controlsRect { return _layout.valid ? displayRect(_layout.controls) : self.bounds; }
 - (dm_tc_layout)touchLayout {
+    if (_layout.valid) {   // in view coordinates; the overlay's top row ignores the side insets (dm_touch_controls.h top_row)
+        dm_display_rect c=_layout.controls; dm_split_insets ci=_layout.controls_insets;
+        return dm_tc_make_area_layout((dm_tc_rect){c.x,c.y,c.width,c.height},(dm_tc_insets){ci.top,ci.left,ci.bottom,ci.right},_layout.separated);
+    }
     UIEdgeInsets i=self.safeAreaInsets;
     return dm_tc_make_layout(self.bounds.size.width, self.bounds.size.height, (dm_tc_insets){i.top,i.left,i.bottom,i.right});
 }
@@ -192,7 +211,7 @@ static CGRect cgRect(dm_tc_rect r) { return CGRectMake(r.x,r.y,r.width,r.height)
 - (CGPoint)stickHome { return cgPoint(self.touchLayout.left_stick); }
 - (CGPoint)stickCentre:(int)i { return i ? _rCentre : self.stickHome; }
 - (CGFloat)stickR:(int)i { return (i ? DM_TC_RSTICK_R : DM_TC_STICK_R) * self.u; }
-- (BOOL)inRightArea:(CGPoint)p { CGRect b = self.bounds; return p.x >= CGRectGetMaxX(b) - b.size.width * DM_TC_RSWIPE; }
+- (BOOL)inRightArea:(CGPoint)p { CGRect b = self.controlsRect; return CGRectContainsPoint(b, p) && p.x >= CGRectGetMaxX(b) - b.size.width * DM_TC_RSWIPE; }
 - (CGPoint)dpadCenter { return cgPoint(self.touchLayout.dpad); }
 - (CGFloat)dpadR { return DM_TC_DPAD_R * self.u; }
 static BOOL isDrop(int b) { return b == B_ZL || b == B_L || b == B_ZR || b == B_R; }
@@ -259,15 +278,16 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     if (changed || stick || _stickShown) [self refresh];   // also refresh on the stick release so the knob returns to the centre
     _stickShown = stick;
 }
-// Touches no control takes (all of them while a physical controller is connected) go to the game's touch screen, normalized on the 16:9 picture that front_ios.m
-// centres in the screen: Super Mario Galaxy's pointer in handheld mode (profile op_mode). The host reports them only in handheld mode, as on the Switch (hle_hid.c touch_read)
+// Touches no control takes (all of them while a physical controller is connected) go to the game's touch screen, normalized on the picture that front_ios.m
+// fits in its picture area (the whole screen, or the upper area of the split). The host reports them only in handheld mode, as on the Switch (hle_hid.c touch_read)
+- (CGRect)pictureArea { return _layout.valid ? displayRect(_layout.picture) : self.bounds; }
 - (void)pushGame {
     if (atomic_load(&g_settings_visible)) { dm_touch_set(NULL,0);return; }
-    CGRect b = self.bounds;
+    CGRect b = self.pictureArea;
     dm_display_geometry geometry=dm_display_make(b.size.width,b.size.height,1,dm_odyssey_display_scene_aspect());
     if (!geometry.valid) { dm_touch_set(NULL,0); return; }
     double w=geometry.picture.width, h=geometry.picture.height;
-    double x0=geometry.picture.x, y0=geometry.picture.y;
+    double x0=b.origin.x+geometry.picture.x, y0=b.origin.y+geometry.picture.y;
     dm_touch t[16]; int n = 0;
     for (int i = 0; i < 16; i++) if (_game[i]) {
         CGPoint p = [_game[i] locationInView:self];
@@ -276,6 +296,7 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
     dm_touch_set(t, n);
 }
 - (BOOL)gameBegin:(UITouch *)t {
+    if (_layout.separated && !CGRectContainsPoint(self.pictureArea, [t locationInView:self])) return NO;   // the fold band and the controls' unclaimed space
     for (int i = 0; i < 16; i++) if (!_game[i]) { _game[i] = t; [_owner setObject:@(C_GAME | (uint64_t)i << 8) forKey:t]; return YES; }
     return NO;
 }
@@ -295,6 +316,7 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); 
             continue;
         }
         if (_padOff) { game |= [self gameBegin:t]; continue; }
+        if (_layout.separated && !CGRectContainsPoint(self.controlsRect, p)) { game |= [self gameBegin:t]; continue; }   // the picture above the controls
         int hit = [self btnAt:p];
         if (hit >= 0) { [_owner setObject:@(C_BTN | (uint64_t)hit << 8) forKey:t]; continue; }
         // diamond, D-pad, left stick: take the one with the smallest distance / grab radius, if it is <= 1
@@ -469,6 +491,7 @@ static void read_pad(GCExtendedGamepad *g) {
 @end
 
 UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWithFrame:frame]; g_view = v; return v; }
+void dm_gamepad_arrange(UIView *view, dm_split_layout layout) { if ([view isKindOfClass:DmGamepad.class]) [(DmGamepad *)view arrange:layout]; }
 void dm_gamepad_geometry_changed(void) {
     // Reflow cancels touches/gear only. Keep physical input, selected controller
     // ownership, motion and feedback epochs intact while folding or resizing.

@@ -1,4 +1,6 @@
 // iOS front end (the iOS implementation of front.h): a centered game-profile-aspect Metal view + a full-screen virtual gamepad layer (DmGamepad.m, controls drawn over the picture).
+// Portrait, and an iPhone Duo half folded over a horizontal fold, put the picture in the upper area and every control in the lower one (dm_split_layout.h, from
+// nxnative e2fadf22); the live Odyssey camera/HUD follows the picture area's aspect. Landscape keeps the controls over a full-screen picture.
 // The host runs on the big-stack thread started by main.m; front_run runs the guest directly on the calling thread.
 #import <UIKit/UIKit.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -10,6 +12,7 @@
 #include "dm.h"
 #include "game_profile.h"
 #include "dm_display_geometry.h"
+#include "dm_split_layout.h"
 #include "odyssey_display.h"
 #import "DmControllerFeedback.h"
 #import "DmCloudSave.h"
@@ -19,6 +22,8 @@
 UIView *dm_gamepad_view(CGRect frame);
 void dm_gamepad_reset(void);
 void dm_gamepad_geometry_changed(void);
+void dm_gamepad_arrange(UIView *view, dm_split_layout layout);
+static void front_ios_layout_log(dm_split_layout layout, NSInteger hinge, BOOL partiallyOpen, NSString *regions, CGRect game);
 void mtl_present_geometry_changed(void);
 void front_ios_boot(void);
 int front_ios_boot_ok(void);
@@ -66,17 +71,46 @@ static DmFPSOverlay *front_ios_fps_label(void);
 - (void)didMoveToWindow { [super didMoveToWindow]; [self setNeedsLayout]; }
 @end
 
+// The root view reads UIKit's division regions (an iPhone Duo's fold, iOS 27.1) in updateConstraints, which registers it for UIKit's automatic invalidation
+// when the regions change, and lays out again
+@interface DmRootView : UIView
+@end
+@implementation DmRootView
++ (BOOL)requiresConstraintBasedLayout { return YES; }
+- (void)updateConstraints {
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+    if (@available(iOS 27.1, *)) {
+        [self reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind options:UIViewReservedRegionQueryOptionsIncludeInactive];
+        [self setNeedsLayout];
+    }
+#endif
+    [super updateConstraints];
+}
+@end
+
 @interface DmRootVC : UIViewController
 @property (nonatomic, strong) DmGameView *game;
 @property (nonatomic, strong) UIView *pad;
 @property (nonatomic, strong) DmFPSOverlay *fps;
 @property BOOL preparingSave;
+@property (nonatomic) BOOL partiallyOpen;          // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
+@property (nonatomic) NSInteger hingeStatus;        // UIHingeStatus; 0 (unknown) without a hinge
+@property (nonatomic, copy) NSString *regionLog;    // the division regions of the last layout, for the log line
 @end
 static __weak DmRootVC *g_root;
 @implementation DmRootVC
+- (void)loadView { self.view = [DmRootView new]; }
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+    if (@available(iOS 27.1, *)) {
+        __weak DmRootVC *weakSelf = self;
+        [self.view addInteraction:[[UIHingeInteraction alloc] initWithUpdateHandler:^(UIHingeInteraction *interaction, UIHingeInteractionUpdate *update) {
+            (void)interaction; [weakSelf hingeChanged:update.hinge];
+        }]];
+    }
+#endif
     front_ios_power_watch();
     if (!front_ios_boot_ok()) {   // No game files: show a hint and do not start the host
         UILabel *lb = [[UILabel alloc] initWithFrame:CGRectInset(self.view.bounds, 40, 40)];
@@ -97,19 +131,54 @@ static __weak DmRootVC *g_root;
     self.fps = front_ios_fps_label();   // above the pad, which hides while a controller is connected
     if (self.fps) [self.view addSubview:self.fps];
 }
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+- (void)hingeChanged:(UIHinge *)hinge API_AVAILABLE(ios(27.1)) {
+    NSInteger status = hinge ? hinge.status : UIHingeStatusUnknown;
+    if (self.hingeStatus != status) { self.hingeStatus = status; LOG("front end: Duo hinge status %ld, angle %.3f", (long)status, hinge.angle); }
+    self.partiallyOpen = status == UIHingeStatusPartiallyOpen;
+    [self.view setNeedsUpdateConstraints];
+    [self.view setNeedsLayout];
+}
+#endif
+// UIKit's division region (an iPhone Duo's fold, including its interactive margins; iOS 27.1) when it crosses the view horizontally, else CGRectNull
+- (CGRect)divisionInBounds:(CGRect)b {
+    CGRect division = CGRectNull;
+    NSMutableArray<NSString *> *log = [NSMutableArray array];
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+    if (@available(iOS 27.1, *)) {
+        for (UIViewReservedRegion *region in [self.view reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind options:UIViewReservedRegionQueryOptionsIncludeInactive]) {
+            CGRect f = region.frame;
+            [log addObject:[NSString stringWithFormat:@"%@ active=%d", NSStringFromCGRect(f), region.isActive]];
+            dm_display_rect d = dm_split_horizontal_division(b.size.width, b.size.height, (dm_display_rect){f.origin.x, f.origin.y, f.size.width, f.size.height});
+            if (CGRectIsNull(division) && d.width > 0) division = CGRectMake(d.x, d.y, d.width, d.height);
+        }
+    }
+#endif
+    self.regionLog = log.count ? [log componentsJoinedByString:@", "] : @"none";
+    (void)b; return division;
+}
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds; if (!self.game) return;
     dm_motion_orientation(self.view.window.windowScene.effectiveGeometry.interfaceOrientation);
     UIEdgeInsets safe=self.view.safeAreaInsets;
-    dm_odyssey_display_geometry(b.size.width,b.size.height,safe.top,safe.left,safe.bottom,safe.right);
-    dm_display_geometry geometry=dm_display_make(b.size.width,b.size.height,1,dm_odyssey_display_scene_aspect());
+    CGRect division=[self divisionInBounds:b];
+    BOOL duo=b.size.height>b.size.width && (self.hingeStatus!=0 || !CGRectIsNull(division));
+    dm_split_layout layout=dm_split_make(b.size.width,b.size.height,(dm_split_insets){safe.top,safe.left,safe.bottom,safe.right},duo,self.partiallyOpen,
+        !CGRectIsNull(division),CGRectIsNull(division) ? (dm_display_rect){0,0,0,0} : (dm_display_rect){division.origin.x,division.origin.y,division.size.width,division.size.height});
+    if (!layout.valid) return;
+    // The live camera/HUD follows the picture area: the whole view in the overlay, the upper area in the split (about 1.47:1 on a half-folded Duo)
+    dm_display_rect area=layout.picture; dm_split_insets inset=layout.picture_insets;
+    dm_odyssey_display_geometry(area.width,area.height,inset.top,inset.left,inset.bottom,inset.right);
+    dm_display_geometry geometry=dm_display_make(area.width,area.height,1,dm_odyssey_display_scene_aspect());
     if (!geometry.valid) return;
     dm_display_rect p=geometry.picture;
-    self.game.frame = CGRectMake(p.x,p.y,p.width,p.height);
+    self.game.frame = CGRectMake(area.x+p.x,area.y+p.y,p.width,p.height);
     self.pad.frame=b;
+    dm_gamepad_arrange(self.pad,layout);   // controls in the controls rectangle; a new arrangement releases held touches
     [self.game setNeedsLayout]; // Display scale can change without a point-size change.
-    [self.fps placeInBounds:b safeArea:self.view.safeAreaInsets];
+    [self.fps placeInBounds:CGRectMake(area.x,area.y,area.width,area.height) safeArea:UIEdgeInsetsMake(inset.top,inset.left,inset.bottom,inset.right)];   // the picture's safe top-left
+    front_ios_layout_log(layout,self.hingeStatus,self.partiallyOpen,self.regionLog,self.game.frame);
 }
 - (void)viewSafeAreaInsetsDidChange {
     [super viewSafeAreaInsetsDidChange]; [self.view setNeedsLayout]; [self.pad setNeedsLayout];
@@ -133,9 +202,18 @@ static __weak DmRootVC *g_root;
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }   // Edge gestures need two swipes, to avoid accidental exits
 - (BOOL)prefersStatusBarHidden { return YES; }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+// Every orientation the Info.plist allows (landscape on an iPhone, all four on an iPad); a Duo's inner display can still present a portrait scene, which splits
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
 @end
 UIViewController *front_ios_root(void) { DmRootVC *root=[DmRootVC new]; g_root=root; return root; }
+static NSString *g_layout_log;
+static void front_ios_layout_log(dm_split_layout l, NSInteger hinge, BOOL partiallyOpen, NSString *regions, CGRect game) {   // one log line per distinct layout
+    NSString *line = [NSString stringWithFormat:@"%s, hinge %ld%s, divisions %@, picture area {{%g, %g}, {%g, %g}}, game %@, controls {{%g, %g}, {%g, %g}}",
+        l.separated ? "split" : "overlay", (long)hinge, partiallyOpen ? " (half open)" : "", regions ?: @"none",
+        l.picture.x, l.picture.y, l.picture.width, l.picture.height, NSStringFromCGRect(game), l.controls.x, l.controls.y, l.controls.width, l.controls.height];
+    if ([line isEqualToString:g_layout_log]) return;
+    g_layout_log = line; LOG("front end: layout %s", line.UTF8String);
+}
 
 // Thermal state and screen brightness for the power and present rows every 300 frames (hle_nvn.c; its weak defaults return -1 on the Mac). thermalState: 0 nominal, 1 fair, 2 serious, 3 critical.
 // Brightness is read on the main thread at start and on each change; every change of the thermal state and of Low Power Mode (which lowers the CPU clock) is logged with the time since launch

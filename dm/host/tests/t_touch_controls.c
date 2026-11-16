@@ -6,7 +6,7 @@ static int checks;
 #define CHECK(c) do { ++checks; if (!(c)) { fprintf(stderr,"failed line %d: %s\n",__LINE__,#c); return 1; } } while (0)
 static int near(double a,double b) { return fabs(a-b)<.000001; }
 int main(void) {
-    CHECK(DM_TC_VERSION==6);
+    CHECK(DM_TC_VERSION==7);
     CHECK(near(DM_TC_IDLE_ALPHA,.06)&&near(DM_TC_PRESSED_ALPHA,.18));
     CHECK(near(DM_TC_TEXT_ALPHA,.32)&&near(DM_TC_RING_ALPHA,.025));
     CHECK(!strcmp(DM_TC_GEAR_SYMBOL,"gearshape")&&DM_TC_GEAR_ICON_SIZE==20&&DM_TC_GEAR_REGULAR_WEIGHT);
@@ -41,6 +41,32 @@ int main(void) {
     CHECK(near(phone.left_stick.x,31+81*phone.unit));
     CHECK(near(phone.left_stick.y,419-82*phone.unit));
     CHECK(dm_tc_contains(phone.gear,(dm_tc_point){phone.gear.x,phone.gear.y}));
+    // v7: the top row ignores the side insets (the Duo's sidebar on the right, the
+    // Dynamic Island) and keeps the top inset; the corner controls are unchanged.
+    dm_tc_layout duo=dm_tc_make_layout(951,669,(dm_tc_insets){9,0,0,59});
+    CHECK(near(dm_tc_shoulder(duo,1,1).x,951-DM_TC_ZL_X*duo.unit));
+    CHECK(near(dm_tc_shoulder(duo,1,0).x,951-DM_TC_L_X*duo.unit));
+    CHECK(near(dm_tc_click(duo,1).x,951-DM_TC_CLICK_X*duo.unit));
+    CHECK(near(dm_tc_shoulder(duo,1,1).y,9+DM_TC_ZL_Y*duo.unit));
+    CHECK(near(dm_tc_shoulder(phone,0,1).x,DM_TC_ZL_X*phone.unit));
+    CHECK(near(duo.face.x,951-59*DM_TC_CORNER_IN-DM_TC_FACE_X*duo.unit));
+    CHECK(duo.gear.x+22<951-59/2.0);   // − / + and the gear stay centred in the safe area
+    // The picture-above-controls split: a controls rectangle in the lower half of
+    // a portrait Duo, laid out in view coordinates with its own safe area.
+    dm_tc_rect lower={0,495.5,669,455.5};
+    dm_tc_layout split=dm_tc_make_area_layout(lower,(dm_tc_insets){0,0,0,0},1);
+    dm_tc_layout alone=dm_tc_make_layout(669,455.5,(dm_tc_insets){0,0,0,0});
+    CHECK(near(split.unit,alone.unit)&&split.unit>1);
+    CHECK(near(split.face.y,alone.face.y+495.5)&&near(split.face.x,alone.face.x));
+    CHECK(near(split.left_stick.y,alone.left_stick.y+495.5)&&near(split.dpad.y,alone.dpad.y+495.5));
+    CHECK(split.gear.y>=495.5&&near(split.gear.x,alone.gear.x));
+    CHECK(dm_tc_shoulder(split,0,1).y-DM_TC_ZL_R*split.unit>495.5);
+    CHECK(dm_tc_pill(split,0).y>495.5&&dm_tc_click(split,1).y>495.5);
+    CHECK(split.left_stick.y+DM_TC_STICK_R*split.unit<=951+.000001);
+    dm_tc_layout insetSplit=dm_tc_make_area_layout(lower,(dm_tc_insets){0,10,0,12},1);
+    CHECK(near(dm_tc_shoulder(insetSplit,1,1).x,669-12-DM_TC_ZL_X*insetSplit.unit));
+    CHECK(dm_tc_make_area_layout((dm_tc_rect){0,NAN,669,455.5},(dm_tc_insets){0},1).unit==0);
+    CHECK(dm_tc_make_area_layout((dm_tc_rect){0,0,0,455.5},(dm_tc_insets){0},1).unit==0);
     CHECK(!dm_tc_contains(phone.gear,(dm_tc_point){phone.gear.x+44,phone.gear.y}));
     dm_tc_gear gear={0}; const uint64_t t=1000000000;
     uint64_t token=dm_tc_gear_begin(&gear,(dm_tc_point){5,5},t,0);

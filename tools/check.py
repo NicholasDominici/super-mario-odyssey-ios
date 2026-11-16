@@ -34,6 +34,7 @@ def main():
             ('local-actions', ['dm/host/tests/t_odyssey_local_feedback.c']),
             ('aspect', ['dm/host/tests/t_present_aspect.c']),
             ('display-geometry', ['dm/ios/tests/t_display_geometry.c']),
+            ('split-layout', ['dm/ios/tests/t_split_layout.c']),
             ('live-camera', ['dm/host/tests/t_odyssey_display.c']),
         ]:
             binary = build / name
