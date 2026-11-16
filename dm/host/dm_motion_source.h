@@ -62,6 +62,17 @@ static inline int dm_motion_rotate(int orientation, const double in[3], double o
     }
     out[2]=in[2]; return 1;
 }
+// On iOS 27 and later the full-screen pad view is CMMotionManager.deviceMotionBody,
+// so Core Motion delivers samples already in the picture's x-right/y-top/z-out
+// frame on whichever display shows it. The interface-orientation map assumes the
+// hardware frame is the screen's portrait frame, which is false on the iPhone
+// Duo's inner display (a quarter turn: up/down and left/right swapped). Use the
+// identity (portrait) map for body-frame samples; keep the orientation map
+// otherwise. An unknown orientation stays unknown so acquisition gating holds.
+static inline int dm_motion_basis(int body_frame, int orientation) {
+    if (orientation < DM_MOTION_PORTRAIT || orientation > DM_MOTION_LANDSCAPE_RIGHT) return 0;
+    return body_frame ? DM_MOTION_PORTRAIT : orientation;
+}
 // CMLogItem uses uptime seconds. Preserve the sample's age while translating
 // into the host's monotonic nanoseconds; never timestamp at queue consumption.
 static inline uint64_t dm_motion_timestamp(double seconds, double uptime_origin, uint64_t clock_origin, uint64_t now) {

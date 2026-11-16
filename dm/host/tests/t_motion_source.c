@@ -23,6 +23,17 @@ int main(void) {
         double gravity[3]={0,0,-1}; CHECK(dm_motion_rotate(o,gravity,out)); CHECK(out[2]==-1);
         CHECK(dm_motion_rotate(o,v,out)); CHECK(close_to(out[0]*out[0]+out[1]*out[1]+out[2]*out[2],14));
     }
+    // iOS 27 body-frame samples are already in the picture's frame: identity map
+    // for every interface orientation; without a body the orientation map holds.
+    for (int o=1;o<=4;o++) {
+        CHECK(dm_motion_basis(0,o)==o); CHECK(dm_motion_basis(1,o)==DM_MOTION_PORTRAIT);
+        CHECK(dm_motion_rotate(dm_motion_basis(1,o),v,out)); CHECK(out[0]==1 && out[1]==2 && out[2]==3);
+    }
+    CHECK(!dm_motion_basis(1,0)); CHECK(!dm_motion_basis(0,0)); CHECK(!dm_motion_basis(1,5));
+    // Duo inner display, landscape-left interface: a pitch about the picture's x
+    // axis must stay on x (the old map moved it to -y, swapping up/down and left/right).
+    double pitch[3]={1,0,0}; CHECK(dm_motion_rotate(dm_motion_basis(1,DM_MOTION_LANDSCAPE_LEFT),pitch,out));
+    CHECK(out[0]==1 && out[1]==0 && out[2]==0);
     double bad[3]={NAN,0,0}; CHECK(!dm_motion_rotate(3,bad,out)); CHECK(!dm_motion_rotate(0,v,out));
     CHECK(dm_motion_timestamp(10,10,t,t)==t);
     CHECK(dm_motion_timestamp(9.9,10,t,t)==t-100000000);

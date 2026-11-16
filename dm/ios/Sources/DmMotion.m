@@ -13,6 +13,9 @@ static GCController *controller;
 static dm_motion_router router;
 static int orientation, requested = DM_MOTION_AUTO;
 static BOOL foreground, controllerRunning, deviceRunning, deviceFailed;
+// iOS 27+: device samples arrive in the motion body's (pad view's) frame, which is
+// already the picture's frame on every display, including the Duo's inner one.
+static BOOL bodyFrame;
 static uint64_t controllerToken, deviceToken, backendEpoch, clockOrigin, nextProbe, probeUntil;
 static double uptimeOrigin;
 static uint64_t raw[3], accepted[3], rejected[3], calibration, errors;
@@ -45,7 +48,8 @@ static void ingest(int source, uint64_t generation, uint64_t token, const double
     double a[3], g[3];
     BOOL valid = token == current && generation == router.generation && sample && sample >= clockOrigin;
     for (int i=0;i<3;i++) if (!isfinite(acc[i]) || !isfinite(gyro[i]) || fabs(acc[i]) > 64 || fabs(gyro[i]) > 100) valid = NO;
-    if (source == 2) valid = valid && dm_motion_rotate(orientation, acc, a) && dm_motion_rotate(orientation, gyro, g);
+    int basis = dm_motion_basis(bodyFrame, orientation);
+    if (source == 2) valid = valid && dm_motion_rotate(basis, acc, a) && dm_motion_rotate(basis, gyro, g);
     else { memcpy(a, acc, sizeof a); memcpy(g, gyro, sizeof g); }
     if (!valid || !dm_motion_observe(&router, generation, source, sample, now)) { ++rejected[source]; return; }
     select_source(now);
@@ -197,6 +201,21 @@ void dm_motion_orientation(UIInterfaceOrientation value) {
     }
     dispatch_async(motionQueue, ^{ if (orientation != o) { orientation=o; configure(); } });
 }
+void dm_motion_body(UIView *view) {
+    initialize();
+    if (!view) return;
+    if (@available(iOS 27.0, *)) {
+        dispatch_async(motionQueue, ^{
+            // Stop first so no queued sample from the hardware frame is taken
+            // as body-frame; configure() restarts with a fresh epoch.
+            stop_device();
+            manager.deviceMotionBody = view;
+            bodyFrame = YES;
+            LOG("motion: device motion comes in the pad view's frame (deviceMotionBody)");
+            configure();
+        });
+    }
+}
 static NSDictionary *snapshot(void) {
         uint64_t now=now_ns(), last=router.last[router.selected];
         dm_feedback_output guest; dm_feedback_poll(now, &guest);
@@ -204,6 +223,7 @@ static NSDictionary *snapshot(void) {
             @"controllerAvailable":@(router.controller), @"deviceAvailable":@(router.device),
             @"sourceGeneration":@(router.generation), @"sourceEpoch":@(backendEpoch),
             @"calibrationGeneration":@(calibration), @"interfaceBasis":@(orientation),
+            @"deviceBasis":@(dm_motion_basis(bodyFrame, orientation)), @"deviceFrame":bodyFrame ? @"view" : @"interface",
             @"sampleAgeMs":last && now>=last ? @((now-last)/1e6) : @(-1),
             @"controllerSampleAgeMs":router.last[1] && now>=router.last[1] ? @((now-router.last[1])/1e6) : @(-1),
             @"deviceSampleAgeMs":router.last[2] && now>=router.last[2] ? @((now-router.last[2])/1e6) : @(-1),

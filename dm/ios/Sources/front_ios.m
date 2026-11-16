@@ -92,6 +92,7 @@ static __weak DmRootVC *g_root;
     self.pad = dm_gamepad_view(self.view.bounds);
     self.pad.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:self.pad];
+    dm_motion_body(self.pad);   // full screen over the picture: iOS 27+ motion arrives in its frame
     dm_controller_feedback_focus(UIApplication.sharedApplication.applicationState==UIApplicationStateActive);
     self.fps = front_ios_fps_label();   // above the pad, which hides while a controller is connected
     if (self.fps) [self.view addSubview:self.fps];
