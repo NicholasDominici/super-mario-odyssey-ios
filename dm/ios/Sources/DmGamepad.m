@@ -30,6 +30,7 @@
 #import "DmGearTouch.h"
 #import "DmControllerFeedback.h"
 #import "DmSettings.h"
+#import "DmDSSkin.h"
 #include <stdatomic.h>
 
 enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
@@ -102,6 +103,7 @@ static void settings_report(NSString *reason) {
     BOOL _padOff;                                  // a physical controller is connected: every touch goes to the game
     UITouch *_game[16];                            // touches on the game's touch screen by finger slot
     dm_split_layout _layout;                       // front_ios.m's picture / controls rectangles (invalid until arranged)
+    DmDSSkin *_dsSkin;                             // bespoke iPhone Duo DS-mode crimson gloss deck
 }
 
 static UIColor *k_idle, *k_on, *k_line, *k_ringFill, *k_text, *k_textOn;
@@ -129,6 +131,8 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   
             k_ringFill = [UIColor colorWithWhite:1 alpha:DM_TC_RING_ALPHA]; k_text = [UIColor colorWithWhite:1 alpha:DM_TC_TEXT_ALPHA]; k_textOn = [UIColor colorWithWhite:1 alpha:DM_TC_PRESSED_TEXT_ALPHA];
         });
         _controls = [CALayer layer]; [self.layer addSublayer:_controls];
+        _dsSkin = [[DmDSSkin alloc] initWithTheme:DmDSSkinThemeOdyssey];
+        [_dsSkin attachToLayer:self.layer];
         _ring = shape(_controls); _ring.fillColor = k_ringFill.CGColor;
         _knob = shape(_controls);
         CAShapeLayer *in = [CAShapeLayer layer]; in.fillColor = nil; in.strokeColor = k_line.CGColor; in.lineWidth = 1.5;   // inner ring of the knob
@@ -203,11 +207,22 @@ static CGRect displayRect(dm_display_rect r) { return CGRectMake(r.x,r.y,r.width
 }
 static CGPoint cgPoint(dm_tc_point p) { return CGPointMake(p.x,p.y); }
 static CGRect cgRect(dm_tc_rect r) { return CGRectMake(r.x,r.y,r.width,r.height); }
+- (BOOL)dsMode { return _layout.valid && _layout.separated; }
 - (CGFloat)u { return self.touchLayout.unit; }
-- (CGPoint)faceCenter { return cgPoint(self.touchLayout.face); }
-- (CGFloat)faceGap { return DM_TC_FACE_GAP * self.u; }
-- (CGFloat)faceR { return DM_TC_FACE_R * self.u; }
-- (CGPoint)facePos:(int)b { return cgPoint(dm_tc_face_position(self.touchLayout,b)); }
+- (CGPoint)faceCenter {
+    if (self.dsMode) {
+        dm_tc_layout l = self.touchLayout;
+        double bottom = l.corner.y + l.corner.height;
+        return CGPointMake(l.corner.x + l.corner.width - DM_DS_FACE_X * l.unit, bottom - DM_DS_PAD_Y * l.unit);
+    }
+    return cgPoint(self.touchLayout.face);
+}
+- (CGFloat)faceGap { return (self.dsMode ? DM_DS_FACE_GAP : DM_TC_FACE_GAP) * self.u; }
+- (CGFloat)faceR { return (self.dsMode ? DM_DS_FACE_R : DM_TC_FACE_R) * self.u; }
+- (CGPoint)facePos:(int)b {
+    CGPoint c = self.faceCenter; CGFloat g = self.faceGap;
+    switch (b) { case B_A: return CGPointMake(c.x + g, c.y); case B_B: return CGPointMake(c.x, c.y + g); case B_X: return CGPointMake(c.x, c.y - g); default: return CGPointMake(c.x - g, c.y); }
+}
 - (CGPoint)stickHome { return cgPoint(self.touchLayout.left_stick); }
 - (CGPoint)stickCentre:(int)i { return i ? _rCentre : self.stickHome; }
 - (CGFloat)stickR:(int)i { return (i ? DM_TC_RSTICK_R : DM_TC_STICK_R) * self.u; }
@@ -432,6 +447,28 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     setPath(_knob, circlePath(CGPointMake(k, k), k));
     CAShapeLayer *in = (CAShapeLayer *)_knob.sublayers.firstObject; CGPathRef ip = circlePath(CGPointMake(k, k), k * 0.62);
     in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);
+
+    BOOL ds = self.dsMode;
+    CGFloat deckTop = CGRectGetMaxY(self.pictureArea);
+    DmDSSkinGeometry sg = {
+        .unit = u,
+        .deckRect = CGRectMake(0, deckTop, self.bounds.size.width, MAX(0, self.bounds.size.height - deckTop)),
+        .controlsRect = self.controlsRect,
+        .faceCenter = self.faceCenter, .faceGap = self.faceGap, .faceR = self.faceR,
+        .stickCenter = self.stickHome, .stickRingR = [self stickR:0], .stickKnobR = DM_TC_KNOB_R * u,
+        .dpadCenter = self.dpadCenter, .dpadR = self.dpadR, .dpadArmW = DM_TC_ARM_W * u,
+        .zlCenter = [self dropCenter:B_ZL], .zlR = [self dropR:B_ZL],
+        .lCenter  = [self dropCenter:B_L],  .lR  = [self dropR:B_L],
+        .zrCenter = [self dropCenter:B_ZR], .zrR = [self dropR:B_ZR],
+        .rCenter  = [self dropCenter:B_R],  .rR  = [self dropR:B_R],
+        .l3Center = [self clickCenter:B_LS], .l3R = DM_TC_CLICK_R * u,
+        .r3Center = [self clickCenter:B_RS], .r3R = DM_TC_CLICK_R * u,
+        .minusRect = [self pillRect:B_MINUS], .plusRect = [self pillRect:B_PLUS], .gearRect = gear,
+        .showFull = _full, .hideControls = _padOff, .showGear = YES,
+    };
+    [_dsSkin configureActive:ds geometry:sg scale:self.traitCollection.displayScale];
+    _controls.hidden = ds || _padOff;
+    _gearIcon.hidden = ds;
     [CATransaction commit];
     [self refresh];
 }
@@ -443,6 +480,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
         _key[b].fillColor = (on ? k_on : k_idle).CGColor; _label[b].foregroundColor = (on ? k_textOn : k_text).CGColor; }
     CGPoint h = self.stickHome, o = [self knobOffset:0];
     _knob.position = CGPointMake(h.x + o.x, h.y + o.y); _knob.fillColor = (_stick[0] ? k_on : k_idle).CGColor;
+    [_dsSkin updateButtons:all stickOffset:o stickHeld:(_stick[0] != nil) gearActive:(_gearTouch != nil)];
     [CATransaction commit];
 }
 
@@ -486,7 +524,7 @@ static void read_pad(GCExtendedGamepad *g) {
         };
     }
     if (chosen) read_pad(chosen.extendedGamepad); else publish();
-    self->_padOff = chosen != nil; self->_controls.hidden = chosen != nil; [self reset];
+    self->_padOff = chosen != nil; self->_controls.hidden = self.dsMode || chosen != nil; [self setNeedsLayout]; [self reset];
 }
 @end
 
