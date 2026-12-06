@@ -23,15 +23,36 @@ _Static_assert(sizeof(NpadState) == 0x28, "NpadState");
 
 // Front-end publishing: the keyboard / touch path (dm_input_set) and the physical controller path (dm_pad_set) are ORed; press edges are latched until the game's next read so short presses are not lost
 static _Atomic uint64_t g_btn, g_axes, g_latch, g_pad_btn, g_pad_axes, g_pad_latch;
+static _Atomic uint64_t g_peek_latch;   // presses since the last dm_input_peek (the overlay's reader)
+static _Atomic int g_hold;              // an overlay holds the input (dm_input_hold)
 static _Atomic int64_t g_sampling = 1 << 16;   // starts high so the history entries below the newest keep positive sampling numbers
 static uint64_t pack(int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     return (uint64_t)(uint16_t)lx | (uint64_t)(uint16_t)ly << 16 | (uint64_t)(uint16_t)rx << 32 | (uint64_t)(uint16_t)ry << 48;
 }
+static int32_t ax(uint64_t v, int i);
+static int32_t pick(int32_t a, int32_t b);
+__attribute__((weak)) void dm_ss_check_pad_shortcut(uint64_t raw_buttons) { (void)raw_buttons; }
 void dm_input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
-    uint64_t old = atomic_exchange(&g_btn, buttons); atomic_fetch_or(&g_latch, buttons & ~old); atomic_store(&g_axes, pack(lx, ly, rx, ry));
+    uint64_t old = atomic_exchange(&g_btn, buttons); atomic_fetch_or(&g_latch, buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_axes, pack(lx, ly, rx, ry));
+    dm_ss_check_pad_shortcut(buttons | atomic_load(&g_pad_btn));
 }
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
-    uint64_t old = atomic_exchange(&g_pad_btn, buttons); atomic_fetch_or(&g_pad_latch, buttons & ~old); atomic_store(&g_pad_axes, pack(lx, ly, rx, ry));
+    uint64_t old = atomic_exchange(&g_pad_btn, buttons); atomic_fetch_or(&g_pad_latch, buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_pad_axes, pack(lx, ly, rx, ry));
+    dm_ss_check_pad_shortcut(buttons | atomic_load(&g_btn));
+}
+void dm_pad_set_player(int player, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    if (player == 0) { dm_pad_set(buttons, lx, ly, rx, ry); return; }
+    dm_ss_check_pad_shortcut(buttons);
+}
+void dm_input_hold(int on) {
+    if (atomic_exchange(&g_hold, on) == on) return;
+    atomic_store(&g_latch, 0); atomic_store(&g_pad_latch, 0);   // a press made for the overlay is not the game's
+}
+void dm_input_peek(uint64_t *buttons, int32_t axes[4]) {
+    uint64_t b = atomic_load(&g_btn) | atomic_load(&g_pad_btn) | atomic_exchange(&g_peek_latch, 0);
+    uint64_t k = atomic_load(&g_axes), p = atomic_load(&g_pad_axes);
+    if (axes) for (int i = 0; i < 4; i++) axes[i] = pick(ax(k, i), ax(p, i));
+    if (buttons) *buttons = b & 0xffffull;
 }
 uint64_t dm_input_samples(void) { return (uint64_t)atomic_load(&g_sampling); }
 // DM_KEYS scripted input (for tests): "seconds:key[+key][~hold seconds][*count/interval seconds],...", e.g. "8:A,12:A,15:Down~0.5,16:A+B,40:A*80/2" (A every 2 s from 40 s on, 80 times). Key names A B X Y LS RS L R ZL ZR (plus the sticks LLeft LUp LRight LDown and RLeft RUp RRight RDown) Plus Minus Left Up Right Down, left stick LLeft LUp LRight LDown,
@@ -99,6 +120,7 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     uint64_t b = atomic_load(&g_btn) | atomic_exchange(&g_latch, 0) | atomic_load(&g_pad_btn) | atomic_exchange(&g_pad_latch, 0);
     uint64_t k = atomic_load(&g_axes), p = atomic_load(&g_pad_axes);
     s->lx = pick(ax(k, 0), ax(p, 0)); s->ly = pick(ax(k, 1), ax(p, 1)); s->rx = pick(ax(k, 2), ax(p, 2)); s->ry = pick(ax(k, 3), ax(p, 3));
+    if (atomic_load(&g_hold)) { b = 0; s->lx = s->ly = s->rx = s->ry = 0; }
     b &= 0xffffull;
     if (s->lx < -STICK_THRESH) b |= 1u << 16;
     if (s->ly > STICK_THRESH) b |= 1u << 17;

@@ -59,6 +59,7 @@ void front_run(void (*guest)(void)) {
         appItem.submenu = appMenu;
         [bar addItem:appItem];
         g_ss_target = [DmSaveStatesMenuTarget new];
+        dm_ss_register_toggle_cb(ss_mac_toggle_from_pad);
         NSMenuItem *statesItem = [NSMenuItem new];
         NSMenu *statesMenu = [[NSMenu alloc] initWithTitle:@"States"];
         NSMenuItem *ssGal = [statesMenu addItemWithTitle:@"Save States…" action:@selector(openGallery:) keyEquivalent:@"l"];

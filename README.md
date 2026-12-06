@@ -27,9 +27,11 @@ have been tested in gameplay. [Installation](#install-it-yourself)
 - Optional **up to 120 displayed FPS** through frame interpolation on supported
   devices.
 - **Save States**: minimal floating bottom-strip screenshot overlay over the live game
-  (accessible from the in-game Settings menu on iPhone/iPad/Duo and `States → Save States…`
-  `⌘⇧L` on macOS) with LZ4-compressed in-place guest RAM, ARM64 thread/kernel/clock, Metal
-  VRAM, and APFS `clonefile` save snapshots.
+  (accessible from the in-game Settings menu on iPhone/iPad/Duo, `States → Save States…`
+  `⌘⇧L` on macOS, or `ZL + ZR + Minus` on any controller) with full gamepad navigation
+  (gameplay input locked while open; D-pad / Left Stick navigates cards, `A` resumes/saves,
+  hold `A` or press `X`/`Y` for Overwrite/Delete, `B` dismisses) and LZ4-compressed
+  in-place guest RAM, ARM64 thread/kernel/clock, Metal VRAM, and APFS `clonefile` save snapshots.
 - Private **iCloud save sync**, under your own developer team's container.
 
 ## Controls
