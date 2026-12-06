@@ -1,8 +1,9 @@
-// Minimal floating Save States strip over the live game (iOS, iPadOS & iPhone Duo).
+// Frosted-glass floating Save States dock over the live game (iOS, iPadOS & iPhone Duo).
 // Supports both touch and full gamepad navigation:
-//   - Touch: tap screenshot to resume, tap + to save, press-and-hold for Overwrite/Delete, tap game above to dismiss.
-//   - Gamepad: ZL+ZR+Minus toggles strip; D-pad/Left Stick navigates; A resumes/saves; hold A or press X/Y for Overwrite/Delete; B dismisses.
+//   - Touch: tap screenshot to load, tap + / header Save to save, press-and-hold for Overwrite/Delete, tap outside dock to dismiss.
+//   - Gamepad: ZL+ZR+Minus toggles dock; D-pad/Left Stick glides focus ring; A loads/saves; X quick-saves; Y or hold A for Overwrite/Delete; B dismisses.
 #import "DmSaveStatesOverlay.h"
+#import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include "hle_savestate.h"
 
@@ -16,7 +17,7 @@ static const uint64_t kSsBtnRight = 1ull << 14;
 static const uint64_t kSsBtnDown  = 1ull << 15;
 
 static NSString *dm_ss_relative_time(uint64_t ts) {
-    if (ts == 0) return @"";
+    if (ts == 0) return @"Saved";
     NSTimeInterval dt = NSDate.date.timeIntervalSince1970 - (double)ts;
     if (dt < 0) dt = 0;
     if (dt < 10) return @"Just now";
@@ -27,6 +28,8 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     return days == 1 ? @"1d ago" : [NSString stringWithFormat:@"%dd ago", days];
 }
 
+#pragma mark - Slot Card
+
 @interface DmSaveSlotCardButton : UIControl <UIContextMenuInteractionDelegate>
 @property (nonatomic) dm_ss_slot_info_t info;
 @property (nonatomic) BOOL isBusy;
@@ -36,18 +39,21 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
 @property (nonatomic, copy) void (^onDelete)(int slot);
 - (void)configureWithInfo:(dm_ss_slot_info_t)info busy:(BOOL)busy;
 - (void)setGamepadFocused:(BOOL)gamepadFocused animated:(BOOL)animated;
+- (void)flashConfirm;
 @end
 
 @implementation DmSaveSlotCardButton {
     UIView *_clipView;
-    UIVisualEffectView *_blurView;
-    UIView *_emptyTint;
+    UIView *_emptyBg;
     UIImageView *_plusView;
     UIImageView *_imageView;
     CAGradientLayer *_fallbackGrad;
     UIImageView *_fallbackIcon;
     CAGradientLayer *_scrimGrad;
-    UILabel *_timeLabel;
+    UIView *_slotPill;
+    UILabel *_slotPillLabel;
+    UILabel *_titleLabel;
+    UIView *_flashView;
     UIView *_busyScrim;
     UIActivityIndicatorView *_spinner;
     CAShapeLayer *_borderLayer;
@@ -57,51 +63,41 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.backgroundColor = UIColor.clearColor;
-    self.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.layer.shadowOpacity = 0.45f;
-    self.layer.shadowRadius = 12.0;
-    self.layer.shadowOffset = CGSizeMake(0, 6);
+    self.clipsToBounds = NO;
 
     _clipView = [[UIView alloc] initWithFrame:self.bounds];
     _clipView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _clipView.userInteractionEnabled = NO;
     _clipView.clipsToBounds = YES;
-    _clipView.layer.cornerRadius = 14.0;
+    _clipView.layer.cornerRadius = 12.0;
     _clipView.layer.cornerCurve = kCACornerCurveContinuous;
     [self addSubview:_clipView];
 
-    // Empty (+) content: ultra-thin dark material + subtle dark tint + centered plus icon
-    _blurView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-    _blurView.frame = _clipView.bounds;
-    _blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [_clipView addSubview:_blurView];
+    // Empty slot card surface
+    _emptyBg = [[UIView alloc] initWithFrame:_clipView.bounds];
+    _emptyBg.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _emptyBg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.065];
+    [_clipView addSubview:_emptyBg];
 
-    _emptyTint = [[UIView alloc] initWithFrame:_clipView.bounds];
-    _emptyTint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _emptyTint.backgroundColor = [UIColor colorWithWhite:0 alpha:0.28];
-    [_clipView addSubview:_emptyTint];
-
-    UIImageSymbolConfiguration *plusCfg = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightMedium];
+    UIImageSymbolConfiguration *plusCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium];
     _plusView = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"plus" withConfiguration:plusCfg]];
-    _plusView.tintColor = [UIColor colorWithWhite:1 alpha:0.72];
+    _plusView.tintColor = [UIColor colorWithWhite:1.0 alpha:0.78];
     _plusView.contentMode = UIViewContentModeCenter;
-    _plusView.frame = _clipView.bounds;
-    _plusView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [_clipView addSubview:_plusView];
 
-    // Occupied content: fallback gradient + icon, full-bleed screenshot, bottom scrim, relative time
+    // Occupied card background + thumbnail
     _fallbackGrad = [CAGradientLayer layer];
     _fallbackGrad.colors = @[
-        (id)[UIColor colorWithWhite:0.16 alpha:1.0].CGColor,
-        (id)[UIColor colorWithWhite:0.08 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.15 green:0.16 blue:0.20 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.07 green:0.075 blue:0.095 alpha:1.0].CGColor,
     ];
     _fallbackGrad.startPoint = CGPointMake(0, 0);
     _fallbackGrad.endPoint = CGPointMake(1, 1);
     [_clipView.layer addSublayer:_fallbackGrad];
 
-    UIImageSymbolConfiguration *padCfg = [UIImageSymbolConfiguration configurationWithPointSize:24 weight:UIImageSymbolWeightRegular];
+    UIImageSymbolConfiguration *padCfg = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightRegular];
     _fallbackIcon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"gamecontroller.fill" withConfiguration:padCfg]];
-    _fallbackIcon.tintColor = [UIColor colorWithWhite:1 alpha:0.24];
+    _fallbackIcon.tintColor = [UIColor colorWithWhite:1.0 alpha:0.24];
     _fallbackIcon.contentMode = UIViewContentModeCenter;
     _fallbackIcon.frame = _clipView.bounds;
     _fallbackIcon.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -113,31 +109,52 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     _imageView.clipsToBounds = YES;
     [_clipView addSubview:_imageView];
 
+    // Crisp bottom gradient scrim (matches promo video 0.42..1.0 -> 0.78 black)
     _scrimGrad = [CAGradientLayer layer];
     _scrimGrad.colors = @[
         (id)UIColor.clearColor.CGColor,
         (id)UIColor.clearColor.CGColor,
-        (id)[UIColor colorWithWhite:0 alpha:0.76].CGColor,
+        (id)[UIColor colorWithWhite:0.0 alpha:0.80].CGColor,
     ];
-    _scrimGrad.locations = @[@0.0, @0.45, @1.0];
+    _scrimGrad.locations = @[@0.0, @0.42, @1.0];
     _scrimGrad.startPoint = CGPointMake(0.5, 0.0);
     _scrimGrad.endPoint = CGPointMake(0.5, 1.0);
     [_clipView.layer addSublayer:_scrimGrad];
 
-    _timeLabel = [UILabel new];
-    _timeLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-    _timeLabel.textColor = [UIColor colorWithWhite:1 alpha:0.96];
-    _timeLabel.numberOfLines = 1;
-    _timeLabel.layer.shadowColor = UIColor.blackColor.CGColor;
-    _timeLabel.layer.shadowOpacity = 0.65f;
-    _timeLabel.layer.shadowRadius = 2.0;
-    _timeLabel.layer.shadowOffset = CGSizeMake(0, 1);
-    [_clipView addSubview:_timeLabel];
+    // Top-left "Slot N" / "New" pill badge (matches promo video)
+    _slotPill = [UIView new];
+    _slotPill.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.56];
+    _slotPill.layer.cornerCurve = kCACornerCurveContinuous;
+    [_clipView addSubview:_slotPill];
+
+    _slotPillLabel = [UILabel new];
+    _slotPillLabel.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightBold];
+    _slotPillLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.88];
+    _slotPillLabel.textAlignment = NSTextAlignmentCenter;
+    [_slotPill addSubview:_slotPillLabel];
+
+    // Bottom-left label (relative timestamp or "Empty Slot")
+    _titleLabel = [UILabel new];
+    _titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    _titleLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.95];
+    _titleLabel.numberOfLines = 1;
+    _titleLabel.layer.shadowColor = UIColor.blackColor.CGColor;
+    _titleLabel.layer.shadowOpacity = 0.65f;
+    _titleLabel.layer.shadowRadius = 2.0;
+    _titleLabel.layer.shadowOffset = CGSizeMake(0, 1);
+    [_clipView addSubview:_titleLabel];
+
+    // Luminous white press flash overlay
+    _flashView = [[UIView alloc] initWithFrame:_clipView.bounds];
+    _flashView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _flashView.backgroundColor = UIColor.whiteColor;
+    _flashView.alpha = 0.0;
+    [_clipView addSubview:_flashView];
 
     // Busy indicator overlay
     _busyScrim = [[UIView alloc] initWithFrame:_clipView.bounds];
     _busyScrim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _busyScrim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.50];
+    _busyScrim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.52];
     _busyScrim.hidden = YES;
     [_clipView addSubview:_busyScrim];
 
@@ -146,7 +163,7 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     _spinner.hidesWhenStopped = YES;
     [_busyScrim addSubview:_spinner];
 
-    // Border stroke layer (crisp 2.5pt white focus ring when gamepad-focused; solid/dashed subtle ring otherwise)
+    // Unselected subtle hairline rim (sliding focus ring is rendered at dock scroll level)
     _borderLayer = [CAShapeLayer layer];
     _borderLayer.fillColor = UIColor.clearColor.CGColor;
     [_clipView.layer addSublayer:_borderLayer];
@@ -160,8 +177,8 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
 
 - (void)updateBorderPath {
     CGRect b = self.bounds;
-    CGFloat inset = _gamepadFocused ? 1.25 : 0.75;
-    CGFloat radius = MAX(0.0, 14.0 - inset);
+    CGFloat inset = 0.5;
+    CGFloat radius = MAX(0.0, 12.0 - inset);
     _borderLayer.frame = b;
     _borderLayer.path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(b, inset, inset) cornerRadius:radius].CGPath;
 }
@@ -169,35 +186,38 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
 - (void)updateFocusStyling {
     BOOL occupied = _info.occupied != 0;
     if (_gamepadFocused) {
-        _borderLayer.strokeColor = UIColor.whiteColor.CGColor;
-        _borderLayer.lineWidth = 2.5;
+        _borderLayer.strokeColor = UIColor.clearColor.CGColor;
+        _borderLayer.lineWidth = 0.0;
         _borderLayer.lineDashPattern = nil;
-        _plusView.tintColor = [UIColor colorWithWhite:1 alpha:0.96];
-        self.layer.shadowColor = UIColor.whiteColor.CGColor;
-        self.layer.shadowOpacity = 0.28f;
-        self.layer.shadowRadius = 14.0;
-        self.layer.shadowOffset = CGSizeMake(0, 4);
+        _plusView.tintColor = [UIColor colorWithWhite:1.0 alpha:0.98];
+        _titleLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.98];
+        if (occupied) {
+            CGFloat imgAlpha = _info.live_session ? 1.0 : 0.90;
+            _imageView.alpha = imgAlpha;
+            _fallbackIcon.alpha = imgAlpha;
+        }
     } else {
         if (occupied) {
-            _borderLayer.strokeColor = [UIColor colorWithWhite:1 alpha:0.24].CGColor;
+            _borderLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
             _borderLayer.lineWidth = 1.0;
             _borderLayer.lineDashPattern = nil;
+            CGFloat imgAlpha = _info.live_session ? 0.80 : 0.70;
+            _imageView.alpha = imgAlpha;
+            _fallbackIcon.alpha = imgAlpha;
+            _titleLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.84];
         } else {
-            _borderLayer.strokeColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
-            _borderLayer.lineWidth = 1.25;
-            _borderLayer.lineDashPattern = @[@6, @5];
+            _borderLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
+            _borderLayer.lineWidth = 1.0;
+            _borderLayer.lineDashPattern = @[@5, @4];
+            _plusView.tintColor = [UIColor colorWithWhite:1.0 alpha:0.72];
+            _titleLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.56];
         }
-        _plusView.tintColor = [UIColor colorWithWhite:1 alpha:0.72];
-        self.layer.shadowColor = UIColor.blackColor.CGColor;
-        self.layer.shadowOpacity = 0.45f;
-        self.layer.shadowRadius = 12.0;
-        self.layer.shadowOffset = CGSizeMake(0, 6);
     }
     [self updateBorderPath];
 }
 
 - (CGAffineTransform)restingTransform {
-    return _gamepadFocused ? CGAffineTransformMakeScale(1.04, 1.04) : CGAffineTransformIdentity;
+    return _gamepadFocused ? CGAffineTransformMakeScale(1.032, 1.032) : CGAffineTransformIdentity;
 }
 
 - (void)setGamepadFocused:(BOOL)gamepadFocused {
@@ -207,11 +227,11 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
 - (void)setGamepadFocused:(BOOL)gamepadFocused animated:(BOOL)animated {
     _gamepadFocused = gamepadFocused;
     [self updateFocusStyling];
-    CGAffineTransform target = self.highlighted ? CGAffineTransformMakeScale(0.96, 0.96) : [self restingTransform];
+    CGAffineTransform target = self.highlighted ? CGAffineTransformMakeScale(0.955, 0.955) : [self restingTransform];
     if (animated) {
         [UIView animateWithDuration:0.24
                               delay:0.0
-             usingSpringWithDamping:0.82
+             usingSpringWithDamping:0.80
               initialSpringVelocity:0.0
                             options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
                          animations:^{ self.transform = target; }
@@ -221,15 +241,38 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     }
 }
 
+- (void)flashConfirm {
+    _flashView.alpha = 0.34;
+    CGAffineTransform rest = [self restingTransform];
+    self.transform = CGAffineTransformScale(rest, 0.955, 0.955);
+    [UIView animateWithDuration:0.18
+                          delay:0.0
+         usingSpringWithDamping:0.78
+          initialSpringVelocity:0.0
+                        options:UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+        self->_flashView.alpha = 0.0;
+        self.transform = rest;
+    } completion:nil];
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.bounds;
     _fallbackGrad.frame = b;
     _scrimGrad.frame = b;
-    _timeLabel.frame = CGRectMake(10, b.size.height - 24, b.size.width - 20, 16);
+    _plusView.frame = CGRectMake(0, 2, b.size.width, b.size.height - 18);
+
+    [_slotPillLabel sizeToFit];
+    CGFloat pillW = MAX(42.0, ceil(_slotPillLabel.bounds.size.width) + 14.0);
+    CGFloat pillH = 17.0;
+    _slotPill.frame = CGRectMake(7.0, 7.0, pillW, pillH);
+    _slotPill.layer.cornerRadius = pillH / 2.0;
+    _slotPillLabel.frame = _slotPill.bounds;
+
+    _titleLabel.frame = CGRectMake(8.0, b.size.height - 21.0, b.size.width - 16.0, 15.0);
     _spinner.center = CGPointMake(b.size.width / 2.0, b.size.height / 2.0);
     [self updateBorderPath];
-    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:b cornerRadius:14.0].CGPath;
 }
 
 - (void)configureWithInfo:(dm_ss_slot_info_t)info busy:(BOOL)busy {
@@ -237,28 +280,26 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     _isBusy = busy;
 
     BOOL occupied = info.occupied != 0;
-    _blurView.hidden = occupied;
-    _emptyTint.hidden = occupied;
+    _emptyBg.hidden = occupied;
     _plusView.hidden = occupied;
 
     _fallbackGrad.hidden = !occupied;
     _fallbackIcon.hidden = !occupied;
     _imageView.hidden = !occupied;
     _scrimGrad.hidden = !occupied;
-    _timeLabel.hidden = !occupied;
 
     if (occupied) {
         UIImage *img = info.thumb_path[0] ? [UIImage imageWithContentsOfFile:@(info.thumb_path)] : nil;
         _imageView.image = img;
         _fallbackIcon.hidden = (img != nil);
-        _timeLabel.text = dm_ss_relative_time(info.timestamp_unix);
-        CGFloat alpha = info.live_session ? 1.0 : 0.62;
-        _imageView.alpha = alpha;
-        _fallbackIcon.alpha = alpha;
-        _timeLabel.alpha = alpha;
+        _slotPillLabel.text = [NSString stringWithFormat:@"Slot %d", info.slot];
+        _slotPill.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.56];
+        _titleLabel.text = dm_ss_relative_time(info.timestamp_unix);
     } else {
         _imageView.image = nil;
-        _timeLabel.text = @"";
+        _slotPillLabel.text = @"New";
+        _slotPill.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
+        _titleLabel.text = @"Save State";
     }
 
     _busyScrim.hidden = !busy;
@@ -266,18 +307,21 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     else [_spinner stopAnimating];
 
     [self updateFocusStyling];
+    [self setNeedsLayout];
 }
 
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
-    CGAffineTransform target = highlighted ? CGAffineTransformMakeScale(0.96, 0.96) : [self restingTransform];
-    [UIView animateWithDuration:0.12 animations:^{
+    CGAffineTransform target = highlighted ? CGAffineTransformMakeScale(0.955, 0.955) : [self restingTransform];
+    [UIView animateWithDuration:0.11 animations:^{
         self.transform = target;
+        self->_flashView.alpha = highlighted ? 0.16 : 0.0;
     }];
 }
 
 - (void)handleTap {
     if (_isBusy) return;
+    [self flashConfirm];
     if (self.onTap) self.onTap(_info.slot);
 }
 
@@ -317,11 +361,13 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     (void)interaction; (void)configuration;
     UIPreviewParameters *params = [UIPreviewParameters new];
     params.backgroundColor = UIColor.clearColor;
-    params.visiblePath = [UIBezierPath bezierPathWithRoundedRect:_clipView.bounds cornerRadius:14.0];
+    params.visiblePath = [UIBezierPath bezierPathWithRoundedRect:_clipView.bounds cornerRadius:12.0];
     return [[UITargetedPreview alloc] initWithView:_clipView parameters:params];
 }
 
 @end
+
+#pragma mark - Overlay View Controller
 
 @interface DmSaveStatesOverlayVC : UIViewController
 - (instancetype)initWithOpenedByGamepad:(BOOL)byGamepad;
@@ -331,17 +377,33 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     UIView *_dismissArea;
     UIView *_fadeView;
     CAGradientLayer *_fadeGrad;
-    UIVisualEffectView *_bannerCapsule;
+
+    // Floating obsidian frosted-glass dock container (matches promo video UI)
+    UIView *_dockWrap;
+    UIVisualEffectView *_dockBlur;
+    UIView *_dockTint;
+    CAShapeLayer *_dockBorder;
+    UILabel *_headerTitleLabel;
+    UILabel *_headerHintLabel;
+    UIButton *_headerSaveBtn;
+    UIView *_bannerPill;
     UILabel *_bannerLabel;
+
+    // Inline Overwrite / Delete glass pill above dock
     UIView *_actionPillWrap;
     UIVisualEffectView *_actionPill;
     UIButton *_overwriteBtn;
     UIButton *_deleteBtn;
+
+    // Horizontal card strip + silky sliding luminous white-cyan focus ring
     UIScrollView *_scrollView;
+    UIView *_focusRingView;
     NSMutableArray<DmSaveSlotCardButton *> *_cards;
-    int _busySlot;   // 0 = none
+    int _firstEmptySlot;  // 0 = none available
+    int _busySlot;        // 0 = none
     NSString *_bannerText;
     BOOL _bannerError;
+    BOOL _didAnimateIn;
 
     // Gamepad navigation & inline action pill state
     BOOL _openedByGamepad;
@@ -383,11 +445,11 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
     cfg.image = [UIImage systemImageNamed:symbol withConfiguration:symCfg];
     cfg.imagePadding = 5.0;
-    cfg.contentInsets = NSDirectionalEdgeInsetsMake(8.0, 14.0, 8.0, 14.0);
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(7.0, 13.0, 7.0, 13.0);
     cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
         NSMutableDictionary *d = [incoming mutableCopy];
-        d[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        d[NSFontAttributeName] = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
         return d;
     };
     UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
@@ -399,7 +461,7 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.clearColor;
 
-    // Tap anywhere on the live game above the floating strip to dismiss (or close action pill first)
+    // Tap anywhere outside the floating dock to dismiss (or close action pill first)
     _dismissArea = [[UIView alloc] initWithFrame:self.view.bounds];
     _dismissArea.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _dismissArea.backgroundColor = [UIColor colorWithWhite:0 alpha:0.001];
@@ -407,44 +469,127 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     [_dismissArea addGestureRecognizer:tap];
     [self.view addSubview:_dismissArea];
 
-    // Subtle bottom fade behind floating rectangles, seamless to physical screen edges
+    // Subtle bottom scrim inside live game viewport so the glass dock pops over bright worlds
     _fadeView = [UIView new];
     _fadeView.userInteractionEnabled = NO;
     _fadeGrad = [CAGradientLayer layer];
     _fadeGrad.colors = @[
         (id)UIColor.clearColor.CGColor,
-        (id)[UIColor colorWithWhite:0 alpha:0.45].CGColor,
-        (id)[UIColor colorWithWhite:0 alpha:0.80].CGColor,
+        (id)[UIColor colorWithWhite:0.0 alpha:0.44].CGColor,
     ];
-    _fadeGrad.locations = @[@0.0, @0.5, @1.0];
+    _fadeGrad.locations = @[@0.0, @1.0];
     _fadeGrad.startPoint = CGPointMake(0.5, 0.0);
     _fadeGrad.endPoint = CGPointMake(0.5, 1.0);
     [_fadeView.layer addSublayer:_fadeGrad];
     [self.view addSubview:_fadeView];
 
-    // Floating status pill (only visible while saving or on error)
-    _bannerCapsule = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-    _bannerCapsule.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    _bannerCapsule.clipsToBounds = YES;
-    _bannerCapsule.hidden = YES;
-    _bannerCapsule.userInteractionEnabled = NO;
-    _bannerLabel = [UILabel new];
-    _bannerLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-    _bannerLabel.textColor = UIColor.whiteColor;
-    [_bannerCapsule.contentView addSubview:_bannerLabel];
-    [self.view addSubview:_bannerCapsule];
+    // Floating obsidian frosted-glass dock container
+    _dockWrap = [UIView new];
+    _dockWrap.backgroundColor = UIColor.clearColor;
+    _dockWrap.layer.shadowColor = UIColor.blackColor.CGColor;
+    _dockWrap.layer.shadowOpacity = 0.48f;
+    _dockWrap.layer.shadowRadius = 22.0;
+    _dockWrap.layer.shadowOffset = CGSizeMake(0, 8);
+    [self.view addSubview:_dockWrap];
 
-    // Sleek glass inline Overwrite / Delete action pill (opened by hold-A or X/Y on an occupied card)
+    _dockBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    _dockBlur.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    _dockBlur.clipsToBounds = YES;
+    _dockBlur.layer.cornerRadius = 20.0;
+    _dockBlur.layer.cornerCurve = kCACornerCurveContinuous;
+    [_dockWrap addSubview:_dockBlur];
+
+    _dockTint = [UIView new];
+    _dockTint.userInteractionEnabled = NO;
+    _dockTint.backgroundColor = [UIColor colorWithRed:0.07 green:0.075 blue:0.095 alpha:0.72];
+    [_dockBlur.contentView addSubview:_dockTint];
+
+    _dockBorder = [CAShapeLayer layer];
+    _dockBorder.fillColor = UIColor.clearColor.CGColor;
+    _dockBorder.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    _dockBorder.lineWidth = 1.0;
+    [_dockBlur.layer addSublayer:_dockBorder];
+
+    // Header row inside dock: "Save States" left, status pill inline, hints / Save button right
+    _headerTitleLabel = [UILabel new];
+    _headerTitleLabel.text = @"Save States";
+    _headerTitleLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightSemibold];
+    _headerTitleLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.94];
+    [_dockBlur.contentView addSubview:_headerTitleLabel];
+
+    _bannerPill = [UIView new];
+    _bannerPill.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
+    _bannerPill.clipsToBounds = YES;
+    _bannerPill.hidden = YES;
+    _bannerPill.userInteractionEnabled = NO;
+    _bannerLabel = [UILabel new];
+    _bannerLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    _bannerLabel.textColor = UIColor.whiteColor;
+    [_bannerPill addSubview:_bannerLabel];
+    [_dockBlur.contentView addSubview:_bannerPill];
+
+    _headerHintLabel = [UILabel new];
+    _headerHintLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+    _headerHintLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
+    _headerHintLabel.textAlignment = NSTextAlignmentRight;
+    [_dockBlur.contentView addSubview:_headerHintLabel];
+
+    UIButtonConfiguration *saveCfg = [UIButtonConfiguration plainButtonConfiguration];
+    saveCfg.title = @"Save";
+    UIImageSymbolConfiguration *sSym = [UIImageSymbolConfiguration configurationWithPointSize:10.5 weight:UIImageSymbolWeightBold];
+    saveCfg.image = [UIImage systemImageNamed:@"plus" withConfiguration:sSym];
+    saveCfg.imagePadding = 4.0;
+    saveCfg.baseForegroundColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+    saveCfg.background.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
+    saveCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    saveCfg.contentInsets = NSDirectionalEdgeInsetsMake(4.0, 10.0, 4.0, 10.0);
+    saveCfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+        NSMutableDictionary *d = [incoming mutableCopy];
+        d[NSFontAttributeName] = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+        return d;
+    };
+    _headerSaveBtn = [UIButton buttonWithConfiguration:saveCfg primaryAction:nil];
+    [_headerSaveBtn addTarget:self action:@selector(headerSaveTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_dockBlur.contentView addSubview:_headerSaveBtn];
+
+    // Horizontal card strip inside dock
+    _scrollView = [UIScrollView new];
+    _scrollView.showsHorizontalScrollIndicator = NO;
+    _scrollView.showsVerticalScrollIndicator = NO;
+    _scrollView.alwaysBounceHorizontal = YES;
+    _scrollView.clipsToBounds = YES;
+    _scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    [_dockBlur.contentView addSubview:_scrollView];
+
+    // Silky sliding luminous white-cyan focus ring (matches promo video)
+    _focusRingView = [UIView new];
+    _focusRingView.userInteractionEnabled = NO;
+    _focusRingView.backgroundColor = UIColor.clearColor;
+    _focusRingView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.98].CGColor;
+    _focusRingView.layer.borderWidth = 2.5;
+    _focusRingView.layer.cornerRadius = 13.5;
+    _focusRingView.layer.cornerCurve = kCACornerCurveContinuous;
+    _focusRingView.layer.shadowColor = [UIColor colorWithRed:0.55 green:0.85 blue:1.0 alpha:1.0].CGColor;
+    _focusRingView.layer.shadowOpacity = 0.82f;
+    _focusRingView.layer.shadowRadius = 10.0;
+    _focusRingView.layer.shadowOffset = CGSizeZero;
+    _focusRingView.layer.zPosition = 50.0;
+    _focusRingView.alpha = 0.0;
+    [_scrollView addSubview:_focusRingView];
+
+    // Sleek glass inline Overwrite / Delete action pill (floats just above dock)
     _actionPillWrap = [UIView new];
     _actionPillWrap.backgroundColor = UIColor.clearColor;
     _actionPillWrap.layer.shadowColor = UIColor.blackColor.CGColor;
     _actionPillWrap.layer.shadowOpacity = 0.45f;
-    _actionPillWrap.layer.shadowRadius = 12.0;
+    _actionPillWrap.layer.shadowRadius = 14.0;
     _actionPillWrap.layer.shadowOffset = CGSizeMake(0, 4);
     _actionPillWrap.hidden = YES;
     _actionPill = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
     _actionPill.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     _actionPill.clipsToBounds = YES;
+    _actionPill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    _actionPill.layer.borderWidth = 1.0;
     [_actionPillWrap addSubview:_actionPill];
     _overwriteBtn = [self makePillButtonWithTitle:@"Overwrite" symbol:@"arrow.triangle.2.circlepath" action:@selector(actionOverwriteTapped)];
     _deleteBtn = [self makePillButtonWithTitle:@"Delete" symbol:@"trash" action:@selector(actionDeleteTapped)];
@@ -452,25 +597,34 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     [_actionPill.contentView addSubview:_deleteBtn];
     [self.view addSubview:_actionPillWrap];
 
-    // Floating horizontal bottom strip
-    _scrollView = [UIScrollView new];
-    _scrollView.showsHorizontalScrollIndicator = NO;
-    _scrollView.showsVerticalScrollIndicator = NO;
-    _scrollView.alwaysBounceHorizontal = YES;
-    _scrollView.clipsToBounds = NO;
-    _scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-    [self.view addSubview:_scrollView];
-
     [self reloadSlots];
     if (_openedByGamepad && _cards.count > 0) {
         _focusIdx = 0;
         [self syncFocusUIAnimated:NO];
     }
+    [self updateHeaderHints];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self startGamepad];
+    if (!_didAnimateIn) {
+        _didAnimateIn = YES;
+        [self.view layoutIfNeeded];
+        _dockWrap.alpha = 0.0;
+        _dockWrap.transform = CGAffineTransformMakeTranslation(0, 32.0);
+        _fadeView.alpha = 0.0;
+        [UIView animateWithDuration:0.28
+                              delay:0.0
+             usingSpringWithDamping:0.86
+              initialSpringVelocity:0.0
+                            options:UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            self->_dockWrap.alpha = 1.0;
+            self->_dockWrap.transform = CGAffineTransformIdentity;
+            self->_fadeView.alpha = 1.0;
+        } completion:nil];
+    }
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -496,7 +650,42 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
 
 - (void)dismissOverlay {
     [self stopGamepad];
+    [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+        self->_dockWrap.alpha = 0.0;
+        self->_dockWrap.transform = CGAffineTransformMakeTranslation(0, 22.0);
+        self->_fadeView.alpha = 0.0;
+        self->_actionPillWrap.alpha = 0.0;
+    } completion:nil];
     [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)headerSaveTapped {
+    if (_busySlot != 0) return;
+    if (_firstEmptySlot > 0) {
+        [self saveSlot:_firstEmptySlot];
+    } else if (_cards.count > 0) {
+        int idx = (_focusIdx >= 0 && _focusIdx < (int)_cards.count) ? _focusIdx : 0;
+        if (_cards[idx].info.occupied) {
+            [self openActionPillForSlot:_cards[idx].info.slot];
+        }
+    }
+}
+
+- (void)updateHeaderHints {
+    BOOL showGamepadHints = (_focusIdx >= 0 || _openedByGamepad);
+    if (_actionSlot > 0) {
+        _headerHintLabel.text = @"A  Confirm   •   B  Back";
+        _headerHintLabel.hidden = NO;
+        _headerSaveBtn.hidden = YES;
+    } else if (showGamepadHints) {
+        BOOL focusedEmpty = (_focusIdx >= 0 && _focusIdx < (int)_cards.count && !_cards[_focusIdx].info.occupied);
+        _headerHintLabel.text = focusedEmpty ? @"A  Save   •   B  Close" : @"A  Load   •   X  Save";
+        _headerHintLabel.hidden = NO;
+        _headerSaveBtn.hidden = YES;
+    } else {
+        _headerHintLabel.hidden = YES;
+        _headerSaveBtn.hidden = (_firstEmptySlot == 0 && _cards.count == 0);
+    }
 }
 
 - (void)startGamepad {
@@ -525,10 +714,51 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     }
 }
 
+- (void)updateFocusRingAnimated:(BOOL)animated {
+    if (_focusIdx < 0 || _focusIdx >= (int)_cards.count) {
+        if (animated) {
+            [UIView animateWithDuration:0.16 animations:^{ self->_focusRingView.alpha = 0.0; }];
+        } else {
+            _focusRingView.alpha = 0.0;
+        }
+        return;
+    }
+    DmSaveSlotCardButton *card = _cards[_focusIdx];
+    CGRect targetBounds = CGRectMake(0, 0, card.bounds.size.width + 5.0, card.bounds.size.height + 5.0);
+    CGPoint targetCenter = card.center;
+    CGAffineTransform targetTransform = CGAffineTransformMakeScale(1.032, 1.032);
+    BOOL wasHidden = (_focusRingView.alpha < 0.05);
+
+    if (animated && !wasHidden) {
+        [UIView animateWithDuration:0.24
+                              delay:0.0
+             usingSpringWithDamping:0.80
+              initialSpringVelocity:0.0
+                            options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            self->_focusRingView.bounds = targetBounds;
+            self->_focusRingView.center = targetCenter;
+            self->_focusRingView.transform = targetTransform;
+            self->_focusRingView.alpha = 1.0;
+        } completion:nil];
+    } else {
+        _focusRingView.bounds = targetBounds;
+        _focusRingView.center = targetCenter;
+        _focusRingView.transform = targetTransform;
+        if (animated) {
+            [UIView animateWithDuration:0.18 animations:^{ self->_focusRingView.alpha = 1.0; }];
+        } else {
+            _focusRingView.alpha = 1.0;
+        }
+    }
+}
+
 - (void)syncFocusUIAnimated:(BOOL)animated {
     for (int i = 0; i < (int)_cards.count; i++) {
         [_cards[i] setGamepadFocused:(i == _focusIdx) animated:animated];
     }
+    [self updateFocusRingAnimated:animated];
+    [self updateHeaderHints];
 }
 
 - (void)scrollToFocusedCardAnimated:(BOOL)animated {
@@ -542,7 +772,7 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     if (targetX < 0.0) targetX = 0.0;
     if (targetX > maxX) targetX = maxX;
     if (animated) {
-        [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction animations:^{
+        [UIView animateWithDuration:0.20 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction animations:^{
             self->_scrollView.contentOffset = CGPointMake(targetX, 0);
         } completion:nil];
     } else {
@@ -583,7 +813,7 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     _actionSlot = slot;
     _actionSel = 0;
     [self syncActionPillStyling];
-    _bannerCapsule.hidden = YES;
+    [self updateHeaderHints];
     _actionPillWrap.hidden = NO;
     [self layoutStrip];
     _actionPillWrap.alpha = 0.0;
@@ -603,6 +833,7 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
 - (void)closeActionPillAnimated:(BOOL)animated {
     if (_actionSlot == 0) return;
     _actionSlot = 0;
+    [self updateHeaderHints];
     if (animated) {
         [UIView animateWithDuration:0.14 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
             self->_actionPillWrap.alpha = 0.0;
@@ -613,16 +844,12 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
                 self->_actionPillWrap.hidden = YES;
                 self->_actionPillWrap.transform = CGAffineTransformIdentity;
                 self->_actionPillWrap.alpha = 1.0;
-                self->_bannerCapsule.hidden = (self->_bannerText.length == 0);
-                [self layoutStrip];
             }
         }];
     } else {
         _actionPillWrap.hidden = YES;
         _actionPillWrap.transform = CGAffineTransformIdentity;
         _actionPillWrap.alpha = 1.0;
-        _bannerCapsule.hidden = (_bannerText.length == 0);
-        [self layoutStrip];
     }
 }
 
@@ -728,8 +955,26 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
         return;
     }
 
-    // X or Y opens inline Overwrite / Delete pill on the focused occupied card
-    if (pressed & (kSsBtnX | kSsBtnY)) {
+    // X: Quick-Save into the next empty slot (or open Overwrite/Delete if all slots are full)
+    if (pressed & kSsBtnX) {
+        if (_busySlot == 0) {
+            if (_firstEmptySlot > 0) {
+                [self saveSlot:_firstEmptySlot];
+            } else {
+                if (_focusIdx < 0) {
+                    _focusIdx = 0;
+                    [self syncFocusUIAnimated:YES];
+                }
+                if (_focusIdx >= 0 && _focusIdx < (int)_cards.count && _cards[_focusIdx].info.occupied) {
+                    [self openActionPillForSlot:_cards[_focusIdx].info.slot];
+                }
+            }
+        }
+        return;
+    }
+
+    // Y: Open Overwrite / Delete pill on the focused occupied card
+    if (pressed & kSsBtnY) {
         if (_focusIdx < 0) {
             _focusIdx = 0;
             [self syncFocusUIAnimated:YES];
@@ -741,7 +986,7 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
         return;
     }
 
-    // A: immediate save on "+", or short-press resume / 0.42s hold for Overwrite/Delete on occupied card
+    // A: immediate save on empty card, or short-press load / 0.42s hold for Overwrite/Delete on occupied card
     if (pressed & kSsBtnA) {
         if (_focusIdx < 0) {
             _focusIdx = 0;
@@ -753,6 +998,7 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
         if (_focusIdx < (int)_cards.count) {
             dm_ss_slot_info_t info = _cards[_focusIdx].info;
             if (!info.occupied) {
+                [_cards[_focusIdx] flashConfirm];
                 [self saveSlot:info.slot];
                 _aDownTime = 0;
                 _aHoldFired = NO;
@@ -775,6 +1021,7 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
         if (_aDownTime > 0 && !_aHoldFired) {
             _aDownTime = 0;
             if (_focusIdx >= 0 && _focusIdx < (int)_cards.count && _cards[_focusIdx].info.occupied) {
+                [_cards[_focusIdx] flashConfirm];
                 [self loadSlot:_cards[_focusIdx].info.slot];
             }
         }
@@ -786,77 +1033,144 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
 - (void)setBanner:(NSString *)text error:(BOOL)isError {
     _bannerText = text;
     _bannerError = isError;
-    if (text.length && _actionSlot == 0) {
+    if (text.length) {
         _bannerLabel.text = text;
-        _bannerLabel.textColor = isError ? [UIColor colorWithRed:1.0 green:0.45 blue:0.45 alpha:1.0] : UIColor.whiteColor;
-        _bannerCapsule.hidden = NO;
+        _bannerLabel.textColor = isError ? [UIColor colorWithRed:1.0 green:0.46 blue:0.46 alpha:1.0] : [UIColor colorWithWhite:1.0 alpha:0.94];
+        _bannerPill.backgroundColor = isError
+            ? [UIColor colorWithRed:0.88 green:0.18 blue:0.22 alpha:0.26]
+            : [UIColor colorWithWhite:1.0 alpha:0.14];
+        _bannerPill.hidden = NO;
     } else {
-        _bannerCapsule.hidden = YES;
+        _bannerPill.hidden = YES;
     }
     [self layoutStrip];
 }
 
 - (void)layoutStrip {
     CGRect b = self.view.bounds;
-    UIEdgeInsets safe = self.view.safeAreaInsets;
-    BOOL isWide = b.size.width > 560.0;
-    CGFloat cardW = isWide ? 182.0 : 164.0;
-    CGFloat cardH = round(cardW * 10.0 / 16.0);
-    CGFloat bottomPad = MAX(safe.bottom, 10.0);
-    CGFloat leadPad = MAX(safe.left, 18.0);
-    CGFloat trailPad = MAX(safe.right, 18.0);
-    CGFloat spacing = 12.0;
-    CGFloat vPad = 10.0;
+    if (b.size.width <= 0 || b.size.height <= 0) return;
 
-    CGFloat fadeH = cardH + 120.0;
-    _fadeView.frame = CGRectMake(0, b.size.height - fadeH, b.size.width, fadeH);
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGRect gameRect = [self gameViewportRectInView:self.view];
+
+    // Determine horizontal bounds inside the live game viewport
+    CGFloat horizMargin = gameRect.size.width > 500.0 ? 22.0 : 12.0;
+    CGFloat maxDockW = MIN(gameRect.size.width - horizMargin * 2.0, 620.0);
+    CGFloat targetDockW = MAX(MIN(gameRect.size.width - 16.0, 340.0), MIN(maxDockW, round(gameRect.size.width * 0.84)));
+    CGFloat dockW = MIN(targetDockW, gameRect.size.width - 16.0);
+
+    CGFloat sidePad = dockW > 420.0 ? 16.0 : 12.0;
+    CGFloat cardGap = dockW > 420.0 ? 12.0 : 9.0;
+    CGFloat innerW = dockW - sidePad * 2.0;
+
+    // Fit 3 Switch-style 16:9.14 cards cleanly side-by-side (scrolls smoothly when 4+)
+    CGFloat cardW = floor((innerW - cardGap * 2.0) / 3.0);
+    cardW = MAX(96.0, MIN(184.0, cardW));
+    CGFloat cardH = round(cardW * 192.0 / 336.0);
+
+    CGFloat headerH = 32.0;
+    CGFloat vPad = 10.0;
+    CGFloat scrollH = cardH + vPad * 2.0;
+    CGFloat dockH = headerH + scrollH + 4.0;
+    CGFloat cornerR = dockW > 420.0 ? 20.0 : 17.0;
+
+    // Position floating glass dock near the bottom of the live game viewport (top screen in DS Mode!)
+    CGFloat safeBottomLimit = b.size.height - MAX(safe.bottom, 10.0);
+    CGFloat dockBottom = MIN(CGRectGetMaxY(gameRect) - 12.0, safeBottomLimit);
+    CGFloat dockX = round(CGRectGetMidX(gameRect) - dockW / 2.0);
+    CGFloat dockY = round(MAX(CGRectGetMinY(gameRect) + 8.0, dockBottom - dockH));
+
+    // Bottom scrim anchored to game viewport bottom
+    CGFloat fadeH = MIN(gameRect.size.height * 0.50, dockH + 86.0);
+    _fadeView.frame = CGRectMake(gameRect.origin.x, CGRectGetMaxY(gameRect) - fadeH, gameRect.size.width, fadeH);
     _fadeGrad.frame = _fadeView.bounds;
 
-    CGFloat scrollH = cardH + vPad * 2.0;
-    CGFloat scrollY = b.size.height - bottomPad - scrollH;
-    _scrollView.frame = CGRectMake(0, scrollY, b.size.width, scrollH);
+    CGAffineTransform savedDockTransform = _dockWrap.transform;
+    _dockWrap.transform = CGAffineTransformIdentity;
+    _dockWrap.bounds = CGRectMake(0, 0, dockW, dockH);
+    _dockWrap.center = CGPointMake(dockX + dockW / 2.0, dockY + dockH / 2.0);
+    _dockWrap.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:_dockWrap.bounds cornerRadius:cornerR].CGPath;
 
-    CGFloat x = leadPad;
+    _dockBlur.frame = _dockWrap.bounds;
+    _dockBlur.layer.cornerRadius = cornerR;
+    _dockTint.frame = _dockBlur.bounds;
+    _dockBorder.frame = _dockBlur.bounds;
+    _dockBorder.path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(_dockBlur.bounds, 0.5, 0.5) cornerRadius:cornerR - 0.5].CGPath;
+    _dockWrap.transform = savedDockTransform;
+
+    // Header layout
+    [_headerTitleLabel sizeToFit];
+    CGFloat titleW = ceil(_headerTitleLabel.bounds.size.width);
+    CGFloat titleH = ceil(_headerTitleLabel.bounds.size.height);
+    _headerTitleLabel.frame = CGRectMake(sidePad, round(8.0 + (22.0 - titleH) / 2.0), titleW, titleH);
+
+    if (!_bannerPill.hidden) {
+        [_bannerLabel sizeToFit];
+        CGFloat bw = ceil(_bannerLabel.bounds.size.width) + 16.0;
+        CGFloat bh = 18.0;
+        _bannerPill.frame = CGRectMake(CGRectGetMaxX(_headerTitleLabel.frame) + 10.0, 10.0, bw, bh);
+        _bannerPill.layer.cornerRadius = bh / 2.0;
+        _bannerLabel.frame = CGRectMake(8.0, round((bh - _bannerLabel.bounds.size.height) / 2.0), _bannerLabel.bounds.size.width, _bannerLabel.bounds.size.height);
+    }
+
+    if (!_headerHintLabel.hidden) {
+        [_headerHintLabel sizeToFit];
+        CGFloat hw = ceil(_headerHintLabel.bounds.size.width);
+        CGFloat hh = ceil(_headerHintLabel.bounds.size.height);
+        _headerHintLabel.frame = CGRectMake(dockW - sidePad - hw, round(9.0 + (22.0 - hh) / 2.0), hw, hh);
+    }
+    if (!_headerSaveBtn.hidden) {
+        [_headerSaveBtn sizeToFit];
+        CGFloat sw = ceil(_headerSaveBtn.bounds.size.width);
+        CGFloat sh = ceil(_headerSaveBtn.bounds.size.height);
+        _headerSaveBtn.frame = CGRectMake(dockW - sidePad - sw, round(8.0 + (24.0 - sh) / 2.0), sw, sh);
+    }
+
+    // Horizontal card strip layout (centers neatly when <= 3 cards, scrolls smoothly when 4+)
+    _scrollView.frame = CGRectMake(0, headerH, dockW, scrollH);
+    NSUInteger count = _cards.count;
+    CGFloat totalCardsW = count > 0 ? (count * cardW + (count - 1) * cardGap) : 0.0;
+    CGFloat startX = (totalCardsW + sidePad * 2.0 <= dockW)
+        ? round((dockW - totalCardsW) / 2.0)
+        : sidePad;
+
+    CGFloat x = startX;
     for (DmSaveSlotCardButton *card in _cards) {
-        // Use bounds + center so 1.04x focus transform stays cleanly centered without frame distortion
         card.bounds = CGRectMake(0, 0, cardW, cardH);
         card.center = CGPointMake(x + cardW / 2.0, vPad + cardH / 2.0);
-        x += cardW + spacing;
+        x += cardW + cardGap;
     }
-    if (_cards.count > 0) x -= spacing;
-    _scrollView.contentSize = CGSizeMake(MAX(x + trailPad, b.size.width), scrollH);
+    if (count > 0) x -= cardGap;
+    _scrollView.contentSize = CGSizeMake(MAX(x + sidePad, dockW), scrollH);
 
+    [self updateFocusRingAnimated:NO];
+
+    // Inline Overwrite / Delete pill floats centered just above the glass dock
     if (!_actionPillWrap.hidden) {
         [_overwriteBtn sizeToFit];
         [_deleteBtn sizeToFit];
-        CGFloat pad = 6.0, gap = 8.0;
+        CGFloat pad = 5.0, gap = 7.0;
         CGFloat owW = ceil(_overwriteBtn.bounds.size.width);
         CGFloat delW = ceil(_deleteBtn.bounds.size.width);
         CGFloat btnH = ceil(MAX(_overwriteBtn.bounds.size.height, _deleteBtn.bounds.size.height));
         CGFloat pillW = pad + owW + gap + delW + pad;
         CGFloat pillH = pad * 2.0 + btnH;
+        CGAffineTransform savedPillT = _actionPillWrap.transform;
+        _actionPillWrap.transform = CGAffineTransformIdentity;
         _actionPillWrap.bounds = CGRectMake(0, 0, pillW, pillH);
-        _actionPillWrap.center = CGPointMake(leadPad + pillW / 2.0, scrollY - 10.0 - pillH / 2.0);
+        _actionPillWrap.center = CGPointMake(CGRectGetMidX(gameRect), dockY - 10.0 - pillH / 2.0);
         _actionPill.frame = _actionPillWrap.bounds;
         _actionPill.layer.cornerRadius = pillH / 2.0;
         _overwriteBtn.frame = CGRectMake(pad, pad, owW, btnH);
         _deleteBtn.frame = CGRectMake(pad + owW + gap, pad, delW, btnH);
         _actionPillWrap.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:_actionPillWrap.bounds cornerRadius:pillH / 2.0].CGPath;
-    } else if (!_bannerCapsule.hidden) {
-        [_bannerLabel sizeToFit];
-        CGFloat bw = _bannerLabel.bounds.size.width + 24.0;
-        CGFloat bh = _bannerLabel.bounds.size.height + 10.0;
-        _bannerCapsule.frame = CGRectMake(leadPad, scrollY - 10.0 - bh, bw, bh);
-        _bannerCapsule.layer.cornerRadius = bh / 2.0;
-        _bannerLabel.frame = CGRectMake(12.0, 5.0, _bannerLabel.bounds.size.width, _bannerLabel.bounds.size.height);
+        _actionPillWrap.transform = savedPillT;
     }
 }
 
-static int compare_slots_newest_first(const void *a, const void *b) {
+static int compare_slots_by_number(const void *a, const void *b) {
     const dm_ss_slot_info_t *sa = (const dm_ss_slot_info_t *)a;
     const dm_ss_slot_info_t *sb = (const dm_ss_slot_info_t *)b;
-    if (sb->timestamp_unix > sa->timestamp_unix) return 1;
-    if (sb->timestamp_unix < sa->timestamp_unix) return -1;
     return sa->slot - sb->slot;
 }
 
@@ -880,25 +1194,28 @@ static int compare_slots_newest_first(const void *a, const void *b) {
             hasEmpty = YES;
         }
     }
-    if (nOcc > 1) qsort(occupied, (size_t)nOcc, sizeof(dm_ss_slot_info_t), compare_slots_newest_first);
+    _firstEmptySlot = hasEmpty ? firstEmpty.slot : 0;
+    if (nOcc > 1) qsort(occupied, (size_t)nOcc, sizeof(dm_ss_slot_info_t), compare_slots_by_number);
 
     __weak DmSaveStatesOverlayVC *weakSelf = self;
-    if (hasEmpty) {
-        DmSaveSlotCardButton *plusCard = [DmSaveSlotCardButton new];
-        [plusCard configureWithInfo:firstEmpty busy:(_busySlot == firstEmpty.slot)];
-        plusCard.onTap = ^(int slot) { [weakSelf saveSlot:slot]; };
-        [_scrollView addSubview:plusCard];
-        [_cards addObject:plusCard];
-    }
-
+    // Occupied slots first in crisp Slot 1, Slot 2, Slot 3… order (matching promo video)
     for (int i = 0; i < nOcc; i++) {
         DmSaveSlotCardButton *card = [DmSaveSlotCardButton new];
         [card configureWithInfo:occupied[i] busy:(_busySlot == occupied[i].slot)];
         card.onTap = ^(int slot) { [weakSelf loadSlot:slot]; };
         card.onOverwrite = ^(int slot) { [weakSelf saveSlot:slot]; };
         card.onDelete = ^(int slot) { [weakSelf deleteSlot:slot]; };
-        [_scrollView addSubview:card];
+        [_scrollView insertSubview:card belowSubview:_focusRingView];
         [_cards addObject:card];
+    }
+
+    // Trailing "+ Save State" card when an empty slot is available
+    if (hasEmpty) {
+        DmSaveSlotCardButton *plusCard = [DmSaveSlotCardButton new];
+        [plusCard configureWithInfo:firstEmpty busy:(_busySlot == firstEmpty.slot)];
+        plusCard.onTap = ^(int slot) { [weakSelf saveSlot:slot]; };
+        [_scrollView insertSubview:plusCard belowSubview:_focusRingView];
+        [_cards addObject:plusCard];
     }
 
     if (_cards.count == 0) {
@@ -948,7 +1265,7 @@ static CALayer *dm_ss_find_metal_layer(CALayer *layer) {
 }
 
 // Apple-screenshot-style capture animation: crisp shutter flash over the live game viewport,
-// brief lifted-frame beat, then spring swoop directly into the saved slot card in the bottom strip.
+// brief lifted-frame beat, then spring swoop directly into the saved slot card in the dock.
 - (void)playSaveScreenshotAnimationForSlot:(int)slot {
     DmSaveSlotCardButton *destCard = [self cardForSlot:slot];
     if (!destCard) return;
@@ -971,7 +1288,7 @@ static CALayer *dm_ss_find_metal_layer(CALayer *layer) {
         [flash removeFromSuperview];
     }];
 
-    // 2. Floating screenshot card that pops inward (Apple screenshot lift) and swoops into the slot
+    // 2. Floating screenshot card that pops inward and swoops into the slot
     UIView *flyWrap = [[UIView alloc] initWithFrame:gameRect];
     flyWrap.userInteractionEnabled = NO;
     flyWrap.backgroundColor = UIColor.clearColor;
@@ -989,11 +1306,10 @@ static CALayer *dm_ss_find_metal_layer(CALayer *layer) {
     flyImg.layer.cornerRadius = 0.0;
     flyImg.layer.cornerCurve = kCACornerCurveContinuous;
     flyImg.layer.borderColor = UIColor.whiteColor.CGColor;
-    flyImg.layer.borderWidth = 3.5;
+    flyImg.layer.borderWidth = 3.0;
     [flyWrap addSubview:flyImg];
     [self.view addSubview:flyWrap];
 
-    // Hold the destination card invisible until the swooping screenshot lands in it
     destCard.alpha = 0.0;
 
     CGFloat insetX = MIN(18.0, gameRect.size.width * 0.04);
@@ -1003,7 +1319,7 @@ static CALayer *dm_ss_find_metal_layer(CALayer *layer) {
     [UIView animateWithDuration:0.13 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
         flyWrap.frame = liftedRect;
         flyWrap.layer.shadowOpacity = 0.42f;
-        flyImg.layer.cornerRadius = 18.0;
+        flyImg.layer.cornerRadius = 16.0;
     } completion:^(BOOL f1) {
         (void)f1;
         [UIView animateWithDuration:0.42
@@ -1013,9 +1329,9 @@ static CALayer *dm_ss_find_metal_layer(CALayer *layer) {
                             options:UIViewAnimationOptionCurveEaseInOut
                          animations:^{
             flyWrap.frame = destRect;
-            flyWrap.layer.shadowRadius = 12.0;
-            flyWrap.layer.shadowOffset = CGSizeMake(0, 6);
-            flyImg.layer.cornerRadius = 14.0;
+            flyWrap.layer.shadowRadius = 10.0;
+            flyWrap.layer.shadowOffset = CGSizeMake(0, 4);
+            flyImg.layer.cornerRadius = 12.0;
             flyImg.layer.borderWidth = 1.0;
             flyImg.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.24].CGColor;
         } completion:^(BOOL f2) {
@@ -1054,6 +1370,17 @@ static void ss_ios_cb(int slot, int is_load, int ok, const char *msg, void *user
             [vc setBanner:(ok ? nil : text) error:!ok];
             [vc reloadSlots];
             if (ok) {
+                // Focus the newly saved card when in gamepad mode
+                if (vc->_focusIdx >= 0) {
+                    for (int i = 0; i < (int)vc->_cards.count; i++) {
+                        if (vc->_cards[i].info.slot == slot) {
+                            vc->_focusIdx = i;
+                            break;
+                        }
+                    }
+                    [vc syncFocusUIAnimated:YES];
+                    [vc scrollToFocusedCardAnimated:YES];
+                }
                 [vc playSaveScreenshotAnimationForSlot:slot];
                 [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
             } else {
@@ -1085,7 +1412,7 @@ static void ss_ios_cb(int slot, int is_load, int ok, const char *msg, void *user
     if (!dm_ss_request_load(slot, ss_ios_cb, (__bridge_retained void *)self)) {
         CFRelease((__bridge CFTypeRef)self);
         _busySlot = 0;
-        [self setBanner:@"Saved in an earlier session" error:YES];
+        [self setBanner:@"Slot unavailable" error:YES];
         [self reloadSlots];
     }
 }
