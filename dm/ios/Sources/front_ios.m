@@ -169,6 +169,8 @@ static __weak DmRootVC *g_root;
     dm_split_layout layout=dm_split_make(b.size.width,b.size.height,(dm_split_insets){safe.top,safe.left,safe.bottom,safe.right},duo,self.partiallyOpen,
         !CGRectIsNull(division),CGRectIsNull(division) ? (dm_display_rect){0,0,0,0} : (dm_display_rect){division.origin.x,division.origin.y,division.size.width,division.size.height});
     if (!layout.valid) return;
+    BOOL folded = (self.hingeStatus == 1) || (!layout.separated && dm_split_is_duo_cover_landscape(b.size.width, b.size.height));
+    layout = dm_split_apply_folded(layout, folded);
     // The live camera/HUD follows the picture area: the whole view in the overlay, the upper area in the split (about 1.47:1 on a half-folded Duo)
     dm_display_rect area=layout.picture; dm_split_insets inset=layout.picture_insets;
     dm_odyssey_display_geometry(area.width,area.height,inset.top,inset.left,inset.bottom,inset.right);
@@ -211,8 +213,8 @@ static __weak DmRootVC *g_root;
 UIViewController *front_ios_root(void) { DmRootVC *root=[DmRootVC new]; g_root=root; return root; }
 static NSString *g_layout_log;
 static void front_ios_layout_log(dm_split_layout l, NSInteger hinge, BOOL partiallyOpen, NSString *regions, CGRect game) {   // one log line per distinct layout
-    NSString *line = [NSString stringWithFormat:@"%s, hinge %ld%s, divisions %@, picture area {{%g, %g}, {%g, %g}}, game %@, controls {{%g, %g}, {%g, %g}}",
-        l.separated ? "split" : "overlay", (long)hinge, partiallyOpen ? " (half open)" : "", regions ?: @"none",
+    NSString *line = [NSString stringWithFormat:@"%s, hinge %ld%s%s, divisions %@, picture area {{%g, %g}, {%g, %g}}, game %@, controls {{%g, %g}, {%g, %g}}",
+        l.separated ? "split" : "overlay", (long)hinge, partiallyOpen ? " (half open)" : "", l.folded ? " (folded)" : "", regions ?: @"none",
         l.picture.x, l.picture.y, l.picture.width, l.picture.height, NSStringFromCGRect(game), l.controls.x, l.controls.y, l.controls.width, l.controls.height];
     if ([line isEqualToString:g_layout_log]) return;
     g_layout_log = line; LOG("front end: layout %s", line.UTF8String);

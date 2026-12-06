@@ -84,6 +84,14 @@ int main(void) {
         CHECK(first[0].separated && !first[1].separated && !first[2].separated && first[3].separated);
         CHECK(!dm_split_equal(first[0], first[1]));
     }
+    // Folded Duo cover display (678x466): controls drop left/right/bottom insets to hug edges
+    // like unfolded vertical, while picture_insets keep the safe area for the game HUD/FPS.
+    CHECK(dm_split_is_duo_cover_landscape(678, 466));
+    CHECK(!dm_split_is_duo_cover_landscape(951, 669) && !dm_split_is_duo_cover_landscape(956, 440) && !dm_split_is_duo_cover_landscape(667, 375));
+    dm_split_layout folded = dm_split_apply_folded(dm_split_make(678, 466, (dm_split_insets){0, 84, 34, 0}, 0, 0, 0, none), 1);
+    CHECK(folded.valid && !folded.separated && folded.folded);
+    CHECK(near(folded.picture_insets.left, 84) && near(folded.picture_insets.bottom, 34));
+    CHECK(near(folded.controls_insets.top, 0) && near(folded.controls_insets.left, 0) && near(folded.controls_insets.bottom, 0) && near(folded.controls_insets.right, 0));
     printf("PASS: %u split layout checks (Duo half-folded portrait, overlay landscape, fold regions, invalid bounds)\n", checks);
     return 0;
 }

@@ -218,7 +218,7 @@ static CGRect displayRect(dm_display_rect r) { return CGRectMake(r.x,r.y,r.width
 - (dm_tc_layout)touchLayout {
     if (_layout.valid) {   // in view coordinates; the overlay's top row ignores the side insets (dm_touch_controls.h top_row)
         dm_display_rect c=_layout.controls; dm_split_insets ci=_layout.controls_insets;
-        return dm_tc_make_area_layout((dm_tc_rect){c.x,c.y,c.width,c.height},(dm_tc_insets){ci.top,ci.left,ci.bottom,ci.right},_layout.separated);
+        return dm_tc_make_area_layout_ex((dm_tc_rect){c.x,c.y,c.width,c.height},(dm_tc_insets){ci.top,ci.left,ci.bottom,ci.right},_layout.separated,_layout.folded);
     }
     UIEdgeInsets i=self.safeAreaInsets;
     return dm_tc_make_layout(self.bounds.size.width, self.bounds.size.height, (dm_tc_insets){i.top,i.left,i.bottom,i.right});
@@ -227,9 +227,10 @@ static CGPoint cgPoint(dm_tc_point p) { return CGPointMake(p.x,p.y); }
 static CGRect cgRect(dm_tc_rect r) { return CGRectMake(r.x,r.y,r.width,r.height); }
 - (CGFloat)u { return self.touchLayout.unit; }
 - (BOOL)dsMode { return _dsSkin != nil && _layout.valid && _layout.separated; }
+- (BOOL)dsFaceMetrics { return self.dsMode || (_layout.valid && _layout.folded); }
 - (CGPoint)faceCenter { return cgPoint(self.touchLayout.face); }
-- (CGFloat)faceGap { return (self.dsMode ? DM_DS_FACE_GAP : DM_TC_FACE_GAP) * self.u; }
-- (CGFloat)faceR { return (self.dsMode ? DM_DS_FACE_R : DM_TC_FACE_R) * self.u; }
+- (CGFloat)faceGap { return (self.dsFaceMetrics ? DM_DS_FACE_GAP : DM_TC_FACE_GAP) * self.u; }
+- (CGFloat)faceR { return (self.dsFaceMetrics ? DM_DS_FACE_R : DM_TC_FACE_R) * self.u; }
 - (CGPoint)facePos:(int)b {
     CGPoint c = self.faceCenter; CGFloat g = self.faceGap;
     switch (b) { case B_A: return CGPointMake(c.x + g, c.y); case B_B: return CGPointMake(c.x, c.y + g); case B_X: return CGPointMake(c.x, c.y - g); default: return CGPointMake(c.x - g, c.y); }
@@ -254,7 +255,8 @@ static CGRect cgRect(dm_tc_rect r) { return CGRectMake(r.x,r.y,r.width,r.height)
     return c;
 }
 - (CGPoint)stickCentre:(int)i { return i ? _rCentre : (_stick[0] ? _lCentre : self.stickHome); }
-- (CGFloat)stickR:(int)i { return (i ? DM_TC_RSTICK_R : DM_TC_STICK_R) * self.u; }
+- (CGFloat)stickR:(int)i { return i ? DM_TC_RSTICK_R * self.u : dm_tc_stick_r(self.touchLayout); }
+- (CGFloat)stickKnobR { return dm_tc_knob_r(self.touchLayout); }
 - (BOOL)inLeftOpenArea:(CGPoint)p { CGRect b = self.controlsRect; return _layout.valid && _layout.separated && CGRectContainsPoint(b, p) && p.x < CGRectGetMidX(b); }
 - (BOOL)inRightArea:(CGPoint)p { CGRect b = self.controlsRect; return CGRectContainsPoint(b, p) && p.x >= CGRectGetMaxX(b) - b.size.width * DM_TC_RSWIPE; }
 - (CGPoint)dpadCenter { return cgPoint(self.touchLayout.dpad); }
@@ -486,7 +488,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     _ring.bounds = CGRectMake(0, 0, 2 * sr, 2 * sr);
     setPath(_ring, circlePath(CGPointMake(sr, sr), sr));
     _ring.position = self.stickHome;
-    CGFloat k = DM_TC_KNOB_R * u; _knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);
+    CGFloat k = self.stickKnobR; _knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);
     setPath(_knob, circlePath(CGPointMake(k, k), k));
     CAShapeLayer *in = (CAShapeLayer *)_knob.sublayers.firstObject; CGPathRef ip = circlePath(CGPointMake(k, k), k * 0.62);
     in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);
