@@ -7094,12 +7094,15 @@ static _Atomic uint64_t g_present_stall_ns;   // For unit tests: an extra pause 
 static CAMetalLayer *g_present_layer_resident;
 void mtl_present_test_stall(uint64_t ns) { g_present_stall_ns = ns; }
 static id<MTLTexture> present_raw_src(id<MTLTexture> src);
+static void present_pipeline(MTLPixelFormat format);
+void mtl_present_geometry_changed(void);
 
 static pthread_mutex_t g_ss_fx_mu = PTHREAD_MUTEX_INITIALIZER;
 static __strong id<MTLTexture> g_ss_before_tex;
 static float g_ss_before_rect[4];
+static int g_ss_ripple_pending;
 static uint64_t g_ss_ripple_t0;
-static const uint64_t kSsRippleDurNs = 780000000ULL;
+static const uint64_t kSsRippleDurNs = 900000000ULL;
 static const uint64_t kSsRippleKeepNs = 200000000ULL;
 
 void mtl_ss_capture_preload_frame(id<MTLTexture> src, const int crop[4]) {
@@ -7149,14 +7152,43 @@ void mtl_ss_capture_preload_frame(id<MTLTexture> src, const int crop[4]) {
 
 void mtl_ss_trigger_load_ripple(void) {
     pthread_mutex_lock(&g_ss_fx_mu);
-    g_ss_ripple_t0 = now_ns();
-    if (!g_ss_ripple_t0) g_ss_ripple_t0 = 1;
+    // Arm the ripple so the clock starts on the FIRST restored frame actually drawn to screen,
+    // preventing restore/thaw/overlay-dismiss latency from consuming the animation window.
+    g_ss_ripple_pending = 1;
+    g_ss_ripple_t0 = 0;
     pthread_mutex_unlock(&g_ss_fx_mu);
+    mtl_present_geometry_changed();   // Drop stale pre-load FrameGen captures/outputs
+}
+
+static int mtl_ss_ripple_active(void) {
+    pthread_mutex_lock(&g_ss_fx_mu);
+    int active = 0;
+    if (g_ss_ripple_pending) {
+        active = 1;
+    } else if (g_ss_ripple_t0) {
+        uint64_t now = now_ns();
+        uint64_t dt = now > g_ss_ripple_t0 ? (now - g_ss_ripple_t0) : 0;
+        if (dt < kSsRippleDurNs) {
+            active = 1;
+        } else if (dt >= kSsRippleDurNs + kSsRippleKeepNs) {
+            g_ss_ripple_t0 = 0;
+            if (g_ss_before_tex) { defer_obj_release(g_ss_before_tex); g_ss_before_tex = nil; }
+        }
+    }
+    pthread_mutex_unlock(&g_ss_fx_mu);
+    return active;
 }
 
 static id<MTLTexture> mtl_ss_ripple_params(float out_uv8[8], double aspect) {
     memset(out_uv8, 0, sizeof(float) * 8);
     pthread_mutex_lock(&g_ss_fx_mu);
+    if (g_ss_ripple_pending) {
+        g_ss_ripple_pending = 0;
+        g_ss_ripple_t0 = now_ns();
+        if (!g_ss_ripple_t0) g_ss_ripple_t0 = 1;
+        MLOG("savestate ripple: started on live present (prev=%dx%d)",
+             (int)g_ss_before_tex.width, (int)g_ss_before_tex.height);
+    }
     uint64_t t0 = g_ss_ripple_t0;
     if (!t0) {
         pthread_mutex_unlock(&g_ss_fx_mu);
@@ -7182,6 +7214,51 @@ static id<MTLTexture> mtl_ss_ripple_params(float out_uv8[8], double aspect) {
     out_uv8[7] = 0.0f;
     pthread_mutex_unlock(&g_ss_fx_mu);
     return prev;
+}
+
+// Present a FrameGen top-down texture through the exact same GPU liquid-refraction ripple shader
+// used by present_encode_m4 so 120 Hz ProMotion FrameGen displays the full ripple seamlessly.
+static BOOL mtl_ss_present_ripple_drawable(id<MTLTexture> src, id<CAMetalDrawable> dr, MTLViewport vp, void (^completion)(double)) {
+    if (!src || !dr || !dr.texture || !g_q) return NO;
+    id<MTLTexture> dst = dr.texture;
+    present_pipeline(dst.pixelFormat);
+    id<MTLCommandBuffer> cb = [g_q commandBuffer];
+    if (!cb) return NO;
+    double dw = dst.width, dh = dst.height;
+    int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = dst;
+    rp.colorAttachments[0].loadAction = full ? MTLLoadActionDontCare : MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!en) return NO;
+    id<MTLTexture> rawSrc = present_raw_src(src);
+    float uv[16] = {
+        0.0f, 0.0f, 1.0f, 1.0f,
+        0.5f / (float)src.width, 0.5f / (float)src.height,
+        ((float)src.width - 0.5f) / (float)src.width, ((float)src.height - 0.5f) / (float)src.height,
+        0, 0, 0, 0, 0, 0, 0, 0
+    };
+    double vp_aspect = (vp.height > 0.0) ? (vp.width / vp.height) : (16.0 / 9.0);
+    id<MTLTexture> prevTex = mtl_ss_ripple_params(uv + 8, vp_aspect);
+    [en setViewport:vp];
+    [en setRenderPipelineState:g_blit_pso];
+    [en setFragmentTexture:rawSrc atIndex:0];
+    [en setFragmentTexture:(prevTex ? prevTex : rawSrc) atIndex:1];
+    [en setFragmentSamplerState:g_blit_samp atIndex:0];
+    [en setFragmentBytes:uv length:sizeof uv atIndex:0];
+    [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [en endEncoding];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; (void)rawSrc; (void)prevTex; }];
+    if (completion) {
+        [dr addPresentedHandler:^(id<MTLDrawable> shown) {
+            completion(shown.presentedTime);
+        }];
+    }
+    [cb presentDrawable:dr];
+    [cb commit];
+    return YES;
 }
 
 static void present_pipeline(MTLPixelFormat format) {

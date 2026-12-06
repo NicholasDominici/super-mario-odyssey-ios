@@ -172,6 +172,8 @@ static void fg_capture(pq_item it, uint64_t ticket, uint64_t epoch) {
     @autoreleasepool {
         id<MTLTexture> src = tex_mtl(&it.t);
         if (src) {
+            extern void mtl_ss_note_present_tex(id<MTLTexture> tex, const int crop[4]);
+            mtl_ss_note_present_tex(src, (it.crop[2] || it.crop[3]) ? it.crop : NULL);
             MTLRegion crop = MTLRegionMake2D(0, 0, src.width, src.height);
             BOOL valid = YES;
             if (it.crop[2] || it.crop[3]) {
@@ -246,7 +248,7 @@ static int fg_display(CAMetalDisplayLinkUpdate *update) {
     // No queue mutex spans Metal: command-buffer allocation, submission, or a
     // presented handler may wait for or synchronously invoke another callback.
     MTLViewport vp = present_viewport(out.texture.width, out.texture.height, update.drawable.texture.width, update.drawable.texture.height, out.logicalAspect);
-    BOOL submitted = [g_fg presentOutput:out drawable:update.drawable viewport:vp completion:^(double time) {
+    void (^onPresented)(double) = ^(double time) {
         if (time <= 0) return;
         atomic_fetch_add(&g_fg_displayed, 1);
         atomic_fetch_add(out.generated ? &g_fg_generated : &g_fg_native_displayed, 1);
@@ -256,7 +258,10 @@ static int fg_display(CAMetalDisplayLinkUpdate *update) {
             if (epoch == g_fg_epoch) g_pres[out.ticket % PRING] = (pres_ent){out.ticket, time};
             pthread_mutex_unlock(&g_pq_mu);
         }
-    }];
+    };
+    BOOL submitted = mtl_ss_ripple_active()
+        ? mtl_ss_present_ripple_drawable(out.texture, update.drawable, vp, onPresented)
+        : [g_fg presentOutput:out drawable:update.drawable viewport:vp completion:onPresented];
     pthread_mutex_lock(&g_pq_mu);
     g_fg_display_submit_busy--;
     if (epoch == g_fg_epoch) {
