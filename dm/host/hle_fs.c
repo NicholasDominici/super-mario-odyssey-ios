@@ -753,3 +753,134 @@ HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", "fsp-srv; save dat
 HLE_FORCE("_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE", "fsp-srv; file read priority, ignored by the host", void, h_fs_SetPrio, int prio) { (void)prio; }
 HLE_FORCE("_ZN2nn2fs6detail18IsEnabledAccessLogEj", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLogMask, unsigned mask) { (void)mask; return 0; }
 HLE_FORCE("_ZN2nn2fs6detail18IsEnabledAccessLogEv", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLog, void) { return 0; }
+
+// ---------- Save state APFS save-directory snapshot / restore ----------
+static void ss_rm_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st)) return;
+    if (!S_ISDIR(st.st_mode)) { unlink(path); return; }
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char child[1400];
+        snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+        ss_rm_tree(child);
+    }
+    closedir(d);
+    rmdir(path);
+}
+
+static int ss_copy_tree(const char *src, const char *dst) {
+    struct stat st;
+    if (lstat(src, &st)) return 0;
+    if (!clonefile(src, dst, 0)) return 1;   // APFS zero-copy instant directory/file clone
+    if (S_ISDIR(st.st_mode)) {
+        if (mkdir(dst, 0755) && errno != EEXIST) return 0;
+        DIR *d = opendir(src);
+        if (!d) return 0;
+        struct dirent *e;
+        int ok = 1;
+        while ((e = readdir(d))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char sc[1400], dc[1400];
+            snprintf(sc, sizeof sc, "%s/%s", src, e->d_name);
+            snprintf(dc, sizeof dc, "%s/%s", dst, e->d_name);
+            if (!ss_copy_tree(sc, dc)) { ok = 0; break; }
+        }
+        closedir(d);
+        return ok;
+    }
+    int in = open(src, O_RDONLY);
+    if (in < 0) return 0;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) { close(in); return 0; }
+    uint8_t buf[65536];
+    ssize_t n;
+    int ok = 1;
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        if (write(out, buf, (size_t)n) != n) { ok = 0; break; }
+    }
+    if (n < 0) ok = 0;
+    close(in); close(out);
+    return ok;
+}
+
+static int ss_restore_dir_contents(const char *src, const char *dst) {
+    struct stat st;
+    if (stat(src, &st) || !S_ISDIR(st.st_mode)) return 1;
+    DIR *d = opendir(dst);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char child[1400];
+            snprintf(child, sizeof child, "%s/%s", dst, e->d_name);
+            ss_rm_tree(child);
+        }
+        closedir(d);
+    } else {
+        mkdir(dst, 0755);
+    }
+    DIR *sd = opendir(src);
+    if (!sd) return 0;
+    struct dirent *e;
+    int ok = 1;
+    while ((e = readdir(sd))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char sc[1400], dc[1400];
+        snprintf(sc, sizeof sc, "%s/%s", src, e->d_name);
+        snprintf(dc, sizeof dc, "%s/%s", dst, e->d_name);
+        if (!ss_copy_tree(sc, dc)) { ok = 0; break; }
+    }
+    closedir(sd);
+    return ok;
+}
+
+static int ss_find_save_dirs(char *work_out, size_t wn, char *commit_out, size_t cn) {
+    work_out[0] = 0;
+    commit_out[0] = 0;
+    for (int i = 0; i < g_nmnt; i++) {
+        if (!g_mnt[i].ro && g_mnt[i].dir[0]) {
+            strlcpy(work_out, g_mnt[i].dir, wn);
+            if (g_mnt[i].commit[0]) strlcpy(commit_out, g_mnt[i].commit, cn);
+            return 1;
+        }
+    }
+    const char *env = getenv("DM_SAVE");
+    if (!env || !*env) env = getenv("DM_SAVE_DIR");
+    if (env && *env) { strlcpy(work_out, env, wn); return 1; }
+    return 0;
+}
+
+int dm_fs_ss_save(const char *slot_dir) {
+    char save_dir[1024], commit_dir[1024];
+    if (!ss_find_save_dirs(save_dir, sizeof save_dir, commit_dir, sizeof commit_dir)) return 1;
+    struct stat st;
+    if (stat(save_dir, &st) || !S_ISDIR(st.st_mode)) return 1;
+    char dst[1200];
+    snprintf(dst, sizeof dst, "%s/save_snap", slot_dir);
+    ss_rm_tree(dst);
+    int ok = ss_copy_tree(save_dir, dst);
+    if (ok && commit_dir[0] && !stat(commit_dir, &st) && S_ISDIR(st.st_mode)) {
+        char cdst[1200];
+        snprintf(cdst, sizeof cdst, "%s/save_commit_snap", slot_dir);
+        ss_rm_tree(cdst);
+        ss_copy_tree(commit_dir, cdst);
+    }
+    return ok;
+}
+
+int dm_fs_ss_restore(const char *slot_dir) {
+    char save_dir[1024], commit_dir[1024], src[1200];
+    if (!ss_find_save_dirs(save_dir, sizeof save_dir, commit_dir, sizeof commit_dir)) return 1;
+    snprintf(src, sizeof src, "%s/save_snap", slot_dir);
+    int ok = ss_restore_dir_contents(src, save_dir);
+    if (ok && commit_dir[0]) {
+        char csrc[1200];
+        snprintf(csrc, sizeof csrc, "%s/save_commit_snap", slot_dir);
+        ss_restore_dir_contents(csrc, commit_dir);
+    }
+    return ok;
+}

@@ -18,6 +18,7 @@
 #import "DmCloudSave.h"
 #import "DmMotion.h"
 #import "DmFPSOverlay.h"
+#import "DmSaveStatesOverlay.h"
 
 UIView *dm_gamepad_view(CGRect frame);
 void dm_gamepad_reset(void);
@@ -275,6 +276,14 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     if (!r) return 0;
     snprintf(out, out_cap, "%s", text.UTF8String ? text.UTF8String : "");
     return 1;
+}
+
+void front_savestates_open(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_savestates_open(); }); return; }
+    if (!g_root) return;
+    dm_gamepad_reset();
+    NSString *title = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"Save States";
+    dm_savestates_present_vc((__bridge void *)g_root, title.UTF8String);
 }
 
 // Save write failed (most likely the phone's storage is full): show a notice on the main thread without blocking the game. hle_fs.c calls this when a save transaction is refused or a mount has to fall back to read-only;

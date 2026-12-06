@@ -7268,6 +7268,10 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
 #endif
     present_pipeline(layer.pixelFormat);   // Same as the original path: the first frame compiles the pipeline before taking the drawable
     if (g_grab_cb) grab_present(src, crop, layer.drawableSize, logical_aspect);   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
+    {
+        extern void mtl_ss_note_present_tex(id<MTLTexture> tex, const int crop[4]);
+        mtl_ss_note_present_tex(src, crop);
+    }
     uint64_t dt0 = now_ns();
     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
     if (!supplied) g_drawable_ns += now_ns() - dt0;
@@ -7643,4 +7647,45 @@ void mtl_wait_state_dump(void) {
          (unsigned long long)g_pq_in, (unsigned long long)g_pq_done, g_cb != nil, atomic_load(&g_sub_thread_set));
 }
 void mtl_alloc_stats(uint64_t *waits, uint64_t *grown, int *n) { *waits = g_alloc_waits; *grown = g_alloc_grown; *n = g_alloc_n; }   // Main submit allocator pool: how many times it waited, how many times it grew, how many exist now
+
+// Save-state helpers exposed to nvn_savestate.m
+void own_ss_enum_live_textures(void (*cb)(id<MTLTexture> tex, void *ctx), void *ctx) {
+    if (!cb) return;
+    pthread_mutex_lock(&g_smu);
+    CFMutableSetRef seen = CFSetCreateMutable(NULL, 0, NULL);
+    for (uint32_t i = 0; i < g_by_serial.cap; i++) {
+        void *v = g_by_serial.vals[i];
+        if (!v || CFSetContainsValue(seen, v)) continue;
+        id obj = (__bridge id)v;
+        if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
+            CFSetAddValue(seen, v);
+            cb((id<MTLTexture>)obj, ctx);
+        }
+    }
+    for (uint32_t i = 0; i < g_alias.cap; i++) {
+        void *v = g_alias.vals[i];
+        if (!v || CFSetContainsValue(seen, v)) continue;
+        id obj = (__bridge id)v;
+        if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
+            CFSetAddValue(seen, v);
+            cb((id<MTLTexture>)obj, ctx);
+        }
+    }
+    CFRelease(seen);
+    pthread_mutex_unlock(&g_smu);
+}
+void mtl_ss_device_and_queue(id<MTLDevice> *dev_out, id<MTLCommandQueue> *q_out) {
+    if (!g_dev) mtl_init();
+    if (dev_out) *dev_out = g_dev;
+    if (q_out) *q_out = g_q;
+}
+void mtl_ss_invalidate_after_restore(void) {
+    atomic_fetch_add(&g_pool_gen, 1);
+    pthread_mutex_lock(&g_rmu);
+    g_reg_gen++;
+    pthread_mutex_unlock(&g_rmu);
+    pthread_mutex_lock(&g_smu);
+    g_ser_gen++;
+    pthread_mutex_unlock(&g_smu);
+}
 #pragma clang attribute pop

@@ -1461,6 +1461,7 @@ static void fstep_tick(const win_t *o) {
     }
 }
 __attribute__((weak)) void dm_odyssey_display_frame_boundary(void) {} // Graphics-only fixtures; host supplies the paired adapter.
+__attribute__((weak)) void dm_ss_present_safepoint(void) {} // Graphics-only fixtures; host supplies hle_savestate.c.
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     dm_odyssey_display_frame_boundary();
     (void)q; win_t *o = (win_t *)w; o->presents++;
@@ -1575,6 +1576,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         if (a_ > 0) trow(f - 8, "@pres_at_ms", a_ * 1e3 - g_t0_ns / 1e6); }   // on-screen present time (ms since process start; presentedTime shares a time base with mach_absolute_time)
     if (f >= 8 && slow_on()) slow_emit(f - 8);
     prev_out = now_ns();
+    dm_ss_present_safepoint();
 }
 
 // ---------- State-only interfaces used by newer-SDK games (SMBW): buffer objects, pool / sampler / texture queries, views, color state, device and window ----------

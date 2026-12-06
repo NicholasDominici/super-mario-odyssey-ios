@@ -15,6 +15,7 @@ static char *g_argv[64] = {"game"}; static int g_argc = 1;
 
 static void guest_main(void) {
     guest_thread_init();
+    guest_gate_stack(0);
     { void dm_oodle_serve_maybe(void); dm_oodle_serve_maybe(); }   // DM_OODLE_SERVE tool mode: the game's own Oodle decoder over stdin / stdout (hle_oodle.c, exits when the input ends)
     uint32_t hmain = svc_thread_main_init();   // Main thread handle: x0 of nnosInitialize (stored in an sdk global, used by ThreadManagerImplByHorizon); x1 = pointer to the argument area
     // Copy Start step by step: _init_libc1 = __nnmusl_init_locks (initializes the stdio etc. locks as recursive locks; skipping it self-deadlocks on nested locking in putc) + __init_ssp.
@@ -93,6 +94,12 @@ static void host_preload(int argc, char **argv) {
     }
     if (!n) { static const char *def[] = DM_GAME_MODULES; for (int k = 0; k < DM_GAME_NMOD && n < MAX_MOD; k++) names[n++] = def[k]; }   // default module list from the game profile's modules (Mario: main sdk)
     load_modules(argv[1], names, n);
+    {
+        void dm_ss_init(const char *dir, const char *title_id, const char *game_title);
+        char tid[24];
+        snprintf(tid, sizeof tid, "%016llX", (unsigned long long)DM_GAME_PROGRAM_ID);
+        dm_ss_init(NULL, tid, DM_GAME_NAME);
+    }
     dm_sdk_major();   // logs the SDK version, which SDK-dependent behaviour follows (loader.c)
     uint64_t ta = now_ns();
     probe_install();   // DM_PROBE probes (for diagnostics)

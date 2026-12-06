@@ -9,6 +9,7 @@
 #include "front.h"
 #include "hle.h"
 #include <signal.h>
+#include "savestate_mac.h"
 
 static CAMetalLayer *g_layer;
 static uint64_t g_btn;
@@ -51,6 +52,21 @@ void front_run(void (*guest)(void)) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        NSMenu *bar = [NSMenu new];
+        NSMenuItem *appItem = [NSMenuItem new];
+        NSMenu *appMenu = [NSMenu new];
+        [appMenu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
+        appItem.submenu = appMenu;
+        [bar addItem:appItem];
+        g_ss_target = [DmSaveStatesMenuTarget new];
+        NSMenuItem *statesItem = [NSMenuItem new];
+        NSMenu *statesMenu = [[NSMenu alloc] initWithTitle:@"States"];
+        NSMenuItem *ssGal = [statesMenu addItemWithTitle:@"Save States…" action:@selector(openGallery:) keyEquivalent:@"l"];
+        ssGal.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+        ssGal.target = g_ss_target;
+        statesItem.submenu = statesMenu;
+        [bar addItem:statesItem];
+        NSApp.mainMenu = bar;
         NSRect r = NSMakeRect(0, 0, 1280, 720);
         NSWindow *win = [[NSWindow alloc] initWithContentRect:r
                                                     styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
@@ -69,6 +85,7 @@ void front_run(void (*guest)(void)) {
         [NSApp activateIgnoringOtherApps:YES];
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp handler:^NSEvent *(NSEvent *e) {
             if (e.window != win) return e;   // Only swallow keys for the game window; other windows such as the software keyboard input box receive typing as usual
+            if (e.modifierFlags & NSEventModifierFlagCommand) return e;   // Let Command shortcuts (⌘⇧L Save States, ⌘Q Quit) reach the menu bar
             if (!e.isARepeat) on_key(e, e.type == NSEventTypeKeyDown);
             return nil;   // Swallow it to avoid the system beep
         }];

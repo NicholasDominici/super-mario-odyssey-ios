@@ -2,6 +2,7 @@
 #import "DmSettings.h"
 #import "DmMotion.h"
 #import "DmDeviceHaptics.h"
+#import "DmSaveStatesOverlay.h"
 #include "game_profile.h"
 
 static NSString *const framegenKey=@"DmFrameGeneration";
@@ -19,11 +20,22 @@ void dm_settings_apply_boot_preferences(void) {
     self.tableView.rowHeight=76;
     self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(close)];
 }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    (void)tableView; return 2;
+}
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    (void)tableView; (void)section; return 3;
+    (void)tableView; return section == 0 ? 1 : 3;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
+    if (indexPath.section == 0) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.textLabel.text = @"Save States";
+        cell.textLabel.adjustsFontForContentSizeCategory = YES;
+        cell.imageView.image = [UIImage systemImageNamed:@"square.stack.3d.up.fill"];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
     static NSString *const titles[]={@"Gyro",@"Device haptics",@"Also with controller"};
     NSInteger row=indexPath.row;
     BOOL supported=dm_device_haptics_settings_supported();
@@ -41,6 +53,15 @@ void dm_settings_apply_boot_preferences(void) {
     toggle.accessibilityLabel=titles[row]; toggle.accessibilityHint=cell.detailTextLabel.text;
     [toggle addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged];
     cell.accessoryView=toggle; return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 0) {
+        [self dismissViewControllerAnimated:YES completion:^{
+            dm_gamepad_settings_visible(NO);
+            front_savestates_open();
+        }];
+    }
 }
 - (void)changed:(UISwitch *)toggle {
     if (toggle.tag==0) dm_motion_settings_set_enabled(toggle.on);

@@ -3,6 +3,8 @@
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <sys/mman.h>
 #include <time.h>
 
 typedef struct { const char *name; void *fn; } hle_ent;
@@ -95,4 +97,49 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
         }
         if (!g->ret) die("unknown gate at %#llx", ret_addr);
     }
+}
+
+// Per-thread host gate stacks (entry.S _dm_gate_stubs / _dm_gate_on_host): keeps SVC frames
+// off guest stacks so guest stack restores during Load State never clobber live C frames.
+#define GATE_SLOTS 1024
+#define GATE_STACK_SIZE (1 << 20)
+extern uint64_t dm_gate_top[GATE_SLOTS];
+extern const uint8_t dm_gate_stubs[];
+static pthread_mutex_t g_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint16_t g_gate_free[GATE_SLOTS];
+static int g_gate_nfree = -1;
+static pthread_key_t g_keygslot;
+static pthread_once_t g_gslot_once = PTHREAD_ONCE_INIT;
+static void gslot_release(void *p) {
+    pthread_mutex_lock(&g_gate_lock);
+    g_gate_free[g_gate_nfree++] = (uint16_t)((uintptr_t)p - 1);
+    pthread_mutex_unlock(&g_gate_lock);
+}
+static void gslot_key_init(void) {
+    if (pthread_key_create(&g_keygslot, gslot_release)) die("cannot create the gate slot key");
+    if ((uintptr_t)dm_gate_top & 0xfff) die("gate stack table %p is not page-aligned", (void *)dm_gate_top);
+}
+void dm_gate_nested(uint64_t sp) { die("SVC gate entered on its own gate stack (sp %#llx)", (unsigned long long)sp); }
+__attribute__((noinline)) void guest_gate_stack(int own_stack) {
+    pthread_once(&g_gslot_once, gslot_key_init);
+    uint8_t *top;
+    if (own_stack) top = (uint8_t *)__builtin_frame_address(0);
+    else {
+        uint8_t *m = mmap(NULL, GATE_STACK_SIZE + 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (m == MAP_FAILED || mprotect(m, 16384, PROT_NONE)) die("cannot map a gate stack (errno %d)", errno);
+        top = m + 16384 + GATE_STACK_SIZE;
+    }
+    uintptr_t prev = (uintptr_t)pthread_getspecific(g_keygslot);
+    int k;
+    if (prev) k = (int)prev - 1;
+    else {
+        pthread_mutex_lock(&g_gate_lock);
+        if (g_gate_nfree < 0) { g_gate_nfree = 0; for (int i = GATE_SLOTS - 1; i >= 0; i--) g_gate_free[g_gate_nfree++] = (uint16_t)i; }
+        if (!g_gate_nfree) die("more than %d threads with a gate stack", GATE_SLOTS);
+        k = g_gate_free[--g_gate_nfree];
+        pthread_mutex_unlock(&g_gate_lock);
+        pthread_setspecific(g_keygslot, (void *)(uintptr_t)(k + 1));
+    }
+    dm_gate_top[k] = (uint64_t)(uintptr_t)top & ~15ull;
+    pthread_setspecific(g_keygate, (void *)(dm_gate_stubs + 16 * k));
 }

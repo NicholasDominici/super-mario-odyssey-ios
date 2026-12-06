@@ -4,7 +4,7 @@ B = build
 # tests that use the game profile need GAME=<base game title ID> (there is no default game); GINC only expands when used, so tests without the profile build as before
 GINC = $(if $(strip $(GAME)),-I../gen/$(GAME) -I../../games/$(GAME),$(error GAME is not set: make GAME=<base game title ID>: $(shell python3 ../../games/game.py list | awk -F'\t' '{printf "%s (%s)  ", $$1, $$3}')))
 GAME_H = ../gen/$(GAME)/game_profile.h
-run: $(B)/t_touch_controls $(B)/t_device_haptics $(B)/t_motion_source $(B)/t_feedback $(B)/t_touch $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old
+run: $(B)/t_touch_controls $(B)/t_device_haptics $(B)/t_motion_source $(B)/t_feedback $(B)/t_touch $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old $(B)/t_savestate
 	$(B)/t_touch_controls
 	$(B)/t_device_haptics
 	$(B)/t_motion_source
@@ -21,6 +21,7 @@ run: $(B)/t_touch_controls $(B)/t_device_haptics $(B)/t_motion_source $(B)/t_fee
 	$(B)/t_altstack
 	$(B)/t_condvar
 	$(B)/t_condvar_old
+	$(B)/t_savestate
 $(B)/t_motion_source: t_motion_source.c ../hle_feedback.c ../dm_feedback.h ../dm_motion_source.h | $(B)
 	clang -std=c11 -O1 -g -Wall -Wextra -Werror -I.. -o $@ t_motion_source.c ../hle_feedback.c
 $(B)/t_device_haptics: t_device_haptics.c ../hle_feedback.c ../dm_feedback.h ../dm_device_haptics_policy.h ../dm_feedback_policy.h ../odyssey_feedback.h | $(B)
@@ -61,6 +62,8 @@ $(B)/t_condvar: t_condvar.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) |
 	clang -O1 -Wno-unused-function -DDM_TEST_HOOKS -I.. $(GINC) -o $@ t_condvar.c t_condvar_stub.c ../hle_thread.c
 $(B)/t_condvar_old: t_condvar.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) | $(B)
 	clang -O1 -Wno-unused-function -DDM_TEST_HOOKS -DDM_TEST_CV_OLD_ORDER -I.. $(GINC) -o $@ t_condvar.c t_condvar_stub.c ../hle_thread.c
+$(B)/t_savestate: t_savestate.c t_condvar_stub.c ../hle_savestate.c ../hle_savestate.h ../hle_thread.c ../hle_os.c ../entry.S ../dm.h $(GAME_H) | $(B)
+	clang -O1 -g -Wall -Wno-unused-function -DDM_TEST_MODULE_OF -DDM_TEST_GUEST_CLOCK -DDM_TEST_REAL_CTX -DDM_TEST_THREAD_ENTER -I.. $(GINC) -o $@ t_savestate.c t_condvar_stub.c ../entry.S -lcompression
 $(B):
 	mkdir -p $@
 .PHONY: run tsan feedback-tsan

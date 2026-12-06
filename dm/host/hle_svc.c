@@ -106,6 +106,7 @@ static int64_t alias_unmapped(uint64_t off, uint64_t n) {
     return c;
 }
 static _Atomic int64_t g_alias_mapped;   // bytes mapped in the alias region (page bitmap)
+static _Atomic uint64_t g_alias_hw;      // high-water offset in the alias region
 static pthread_mutex_t g_phys_mu = PTHREAD_MUTEX_INITIALIZER;   // mem_map_limit: the pool check and the map it allows are one step
 
 // Diagnostic DM_ALIAS_WINDOWS=<window MB>: every 30 s, the mapped memory of each window of that size in the alias region (windows aligned to the size in absolute addresses, counted from the page
@@ -251,8 +252,8 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (rc) { if (DM_GAME_MEM_MAP_LIMIT && num == 0x2C) pthread_mutex_unlock(&g_phys_mu); die("SVC %#x mprotect %p+%#zx errno=%d", num, a, size, errno); }
         if (g_flag.svc) LOG("%sPhysicalMemory %p+%#zx", num == 0x2C ? "Map" : "Unmap", a, size);
         // how deep the alias region is used (one line per 256 MB crossed): for sizing the reservation and alias region (iOS caps a single reservation at 6 GB)
-        if (num == 0x2C) { static _Atomic uint64_t hw; uint64_t end = (uint64_t)(a + size - g_alias), old = atomic_load(&hw);
-            while (end > old && !atomic_compare_exchange_weak(&hw, &old, end)) {}
+        if (num == 0x2C) { uint64_t end = (uint64_t)(a + size - g_alias), old = atomic_load(&g_alias_hw);
+            while (end > old && !atomic_compare_exchange_weak(&g_alias_hw, &old, end)) {}
             if (end > old && end >> 28 != old >> 28) LOG("[mem] alias region mapped up to +%.2f GB (alias region %.2f GB)", end / 1073741824.0, g_alias_cap / 1073741824.0); }
         // Total actually mapped in the alias region (one line per 256 MB crossed, up or down): how much physical memory the game uses and whether it keeps growing. Counted with a page bitmap, only pages whose state really changed --
         // the SDK maps pages that are already mapped and unmaps ranges larger than what it mapped (Engage unmaps 0x1000000 and then 0x103f000 at the same address), so counting requested sizes went negative
@@ -302,4 +303,144 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("SVC %#x x0=%#llx x1=%#llx x2=%#llx (placeholder returns success)", num, regs[0], regs[1], regs[2]); }
         regs[0] = 0; return 0;
     }
+}
+
+// ---------- Save state memory span enumeration & SVC mapping snapshot/restore ----------
+#include "hle_savestate.h"
+
+int dm_svc_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans) {
+    int n = 0;
+    // 1. Loaded module writable data + bss (excluding key_page and read-only/exec sections)
+    for (int i = 0; i < g_nmod && n < max_spans; i++) {
+        const module_t *m = &g_mod[i];
+        if (!m->base) continue;
+        if (m->key_page_off > m->data_off) {
+            uint64_t lo = ((uint64_t)(uintptr_t)(m->base + m->data_off)) & ~(uint64_t)0x3FFF;
+            uint64_t hi = (uint64_t)(uintptr_t)(m->base + m->key_page_off);
+            if (hi > lo) out[n++] = (dm_ss_mem_span_t){ (uintptr_t)lo, (size_t)(hi - lo), 1 };
+        }
+    }
+    pthread_mutex_lock(&g_map_lock);
+    // 2. Guest heap [0, g_heap_cur)
+    size_t hcur = g_heap_cur;
+    if (g_heap && hcur > 0 && n < max_spans) {
+        out[n++] = (dm_ss_mem_span_t){ (uintptr_t)g_heap, hcur, 2 };
+    }
+    // 3. Active g_map entries (stacks, shared memory)
+    for (int i = 0; i < g_nmap && n < max_spans; i++) {
+        if (!g_map[i].size) continue;
+        out[n++] = (dm_ss_mem_span_t){ (uintptr_t)g_map[i].base, (size_t)g_map[i].size, 3 };
+    }
+    // 4. Active contiguous runs in g_alias from g_alias_bits (4 KiB Horizon pages)
+    if (g_alias && g_alias_bits) {
+        size_t hw = (size_t)atomic_load(&g_alias_hw);
+        if (hw > g_alias_cap) hw = g_alias_cap;
+        size_t npg = hw >> 12;
+        size_t run_start = 0;
+        int in_run = 0;
+        for (size_t p = 0; p < npg; p++) {
+            int mapped = (int)((atomic_load_explicit(&g_alias_bits[p >> 6], memory_order_relaxed) >> (p & 63)) & 1u);
+            if (mapped && !in_run) { run_start = p; in_run = 1; }
+            else if (!mapped && in_run) {
+                if (n < max_spans) out[n++] = (dm_ss_mem_span_t){ (uintptr_t)(g_alias + (run_start << 12)), (p - run_start) << 12, 4 };
+                in_run = 0;
+            }
+        }
+        if (in_run && n < max_spans) {
+            out[n++] = (dm_ss_mem_span_t){ (uintptr_t)(g_alias + (run_start << 12)), (npg - run_start) << 12, 4 };
+        }
+    }
+    pthread_mutex_unlock(&g_map_lock);
+    return n;
+}
+
+int dm_svc_ss_save(dm_ss_svc_state_t *out) {
+    memset(out, 0, sizeof *out);
+    pthread_mutex_lock(&g_map_lock);
+    out->heap_cur = g_heap_cur;
+    out->alias_hw = atomic_load(&g_alias_hw);
+    out->alias_mapped = atomic_load(&g_alias_mapped);
+    out->nmap = (uint32_t)g_nmap;
+    if (g_nmap > 0) {
+        out->maps_bytes = (size_t)g_nmap * sizeof(g_map[0]);
+        out->maps_copy = malloc(out->maps_bytes);
+        if (!out->maps_copy) { pthread_mutex_unlock(&g_map_lock); return 0; }
+        memcpy(out->maps_copy, g_map, out->maps_bytes);
+    }
+    if (g_alias_bits && g_alias_cap) {
+        size_t aw = (g_alias_cap >> 18) + 1;
+        out->alias_words = (uint32_t)aw;
+        out->alias_bits_copy = malloc(aw * sizeof(uint64_t));
+        if (!out->alias_bits_copy) { pthread_mutex_unlock(&g_map_lock); dm_svc_ss_free(out); return 0; }
+        for (size_t i = 0; i < aw; i++) out->alias_bits_copy[i] = atomic_load_explicit(&g_alias_bits[i], memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&g_map_lock);
+    return 1;
+}
+
+int dm_svc_ss_restore(const dm_ss_svc_state_t *st) {
+    if (!st) return 0;
+    size_t pg = (size_t)getpagesize();
+    pthread_mutex_lock(&g_map_lock);
+    // 1. Reconcile guest heap permissions [0, st->heap_cur)
+    if (g_heap) {
+        size_t cur = g_heap_cur;
+        if (st->heap_cur > cur) {
+            if (mprotect(g_heap + cur, st->heap_cur - cur, PROT_READ | PROT_WRITE)) {
+                LOG("[RED] savestate: heap mprotect grow %#zx -> %#zx failed: %s", cur, st->heap_cur, strerror(errno));
+            }
+        } else if (cur > st->heap_cur) {
+            mprotect(g_heap + st->heap_cur, cur - st->heap_cur, PROT_NONE);
+        }
+        g_heap_cur = st->heap_cur;
+    }
+    // 2. Reconcile g_map stack/shared regions: ensure saved entries are RW before mem restore
+    if (g_stack && st->maps_copy) {
+        const typeof(g_map[0]) *smaps = (const typeof(g_map[0]) *)st->maps_copy;
+        for (uint32_t i = 0; i < st->nmap; i++) {
+            if (!smaps[i].size) continue;
+            uintptr_t lo = smaps[i].base & ~(pg - 1);
+            uintptr_t hi = (smaps[i].base + smaps[i].size + pg - 1) & ~(pg - 1);
+            if (hi > lo) mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE);
+        }
+    }
+    if (st->nmap <= MAX_MAP) {
+        if (st->nmap && st->maps_copy) memcpy(g_map, st->maps_copy, st->maps_bytes);
+        g_nmap = (int)st->nmap;
+    }
+    // 3. Reconcile g_alias_bits & page protections
+    if (g_alias && g_alias_bits && st->alias_bits_copy) {
+        size_t aw = (g_alias_cap >> 18) + 1;
+        if (st->alias_words < aw) aw = st->alias_words;
+        size_t max_hw = (size_t)atomic_load(&g_alias_hw);
+        if (st->alias_hw > max_hw) max_hw = (size_t)st->alias_hw;
+        if (max_hw > g_alias_cap) max_hw = g_alias_cap;
+        size_t host_pages = (max_hw + pg - 1) / pg;
+        size_t h4k_per_pg = pg >> 12;
+        for (size_t hp = 0; hp < host_pages; hp++) {
+            int want = 0, have = 0;
+            for (size_t sub = 0; sub < h4k_per_pg; sub++) {
+                size_t p4 = hp * h4k_per_pg + sub;
+                if ((p4 >> 6) < aw) {
+                    if ((st->alias_bits_copy[p4 >> 6] >> (p4 & 63)) & 1u) want = 1;
+                    if ((atomic_load_explicit(&g_alias_bits[p4 >> 6], memory_order_relaxed) >> (p4 & 63)) & 1u) have = 1;
+                }
+            }
+            if (want && !have) mprotect(g_alias + hp * pg, pg, PROT_READ | PROT_WRITE);
+            else if (!want && have) mprotect(g_alias + hp * pg, pg, PROT_NONE);
+        }
+        for (size_t i = 0; i < aw; i++) atomic_store_explicit(&g_alias_bits[i], st->alias_bits_copy[i], memory_order_relaxed);
+        atomic_store(&g_alias_hw, st->alias_hw);
+        atomic_store(&g_alias_mapped, st->alias_mapped);
+    }
+    pthread_mutex_unlock(&g_map_lock);
+    return 1;
+}
+
+void dm_svc_ss_free(dm_ss_svc_state_t *st) {
+    if (!st) return;
+    free(st->maps_copy);
+    free(st->alias_bits_copy);
+    free(st->alias_exposed_copy);
+    memset(st, 0, sizeof *st);
 }

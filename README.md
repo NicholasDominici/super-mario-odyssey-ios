@@ -26,6 +26,10 @@ have been tested in gameplay. [Installation](#install-it-yourself)
 - **PS5 DualSense support**, with independent handle haptics and adaptive trigger feedback for supported game events.
 - Optional **up to 120 displayed FPS** through frame interpolation on supported
   devices.
+- **Save States**: minimal floating bottom-strip screenshot overlay over the live game
+  (accessible from the in-game Settings menu on iPhone/iPad/Duo and `States → Save States…`
+  `⌘⇧L` on macOS) with LZ4-compressed in-place guest RAM, ARM64 thread/kernel/clock, Metal
+  VRAM, and APFS `clonefile` save snapshots.
 - Private **iCloud save sync**, under your own developer team's container.
 
 ## Controls

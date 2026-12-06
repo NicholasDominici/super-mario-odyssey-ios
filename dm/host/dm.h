@@ -69,7 +69,9 @@ uint64_t guest_ns(void);              // Guest clock (hle_os.c; does not advance
 int dm_detclock_enabled(void);
 void dm_guest_clock_advanced(void);
 void guest_clock_freeze(int on);
-void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (1 background, 2 system keyboard); see hle_os.c
+enum { DM_CLOCK_SAVESTATE = 7 };   // Save state quiesce
+void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (1 background, 2 system keyboard, 7 save state); see hle_os.c
+void guest_gate_stack(int own_stack);   // Switch this thread's SVC gate to a host gate stack (hle.c)
 void dm_guest_frame_tick(void);        // Called on every present (hle_nvn.c): when DM_DETCLOCK is on, advances the guest clock by one fixed step
 uint64_t dm_nvn_frame_count(void);
 uint64_t dm_nvn_sub_cpu_ns(void);     // Cumulative CPU nanoseconds of submit (excluding present)
