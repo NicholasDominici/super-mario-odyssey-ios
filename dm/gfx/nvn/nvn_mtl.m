@@ -323,11 +323,11 @@ void mtl_init(void) {
     g_ct = [g_dev newArgumentTableWithDescriptor:atd error:&ate]; if (!g_ct) MDIE("failed to create the compute argument table: %s", ate.localizedDescription.UTF8String);
     g_up_ct = [g_dev newArgumentTableWithDescriptor:atd error:&ate]; if (!g_up_ct) MDIE("failed to create the upload compute argument table: %s", ate.localizedDescription.UTF8String);
     MTL4ArgumentTableDescriptor *pad = [MTL4ArgumentTableDescriptor new];
-    pad.maxTextureBindCount = 1; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1;
+    pad.maxTextureBindCount = 2; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1;
     g_present_args = [g_dev newArgumentTableWithDescriptor:pad error:&ate];
     if (!g_present_args) MDIE("failed to create the present argument table: %s", ate.localizedDescription.UTF8String);
     for (int i = 0; i < 3; i++) {
-        g_present_uv[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
+        g_present_uv[i] = [g_dev newBufferWithLength:sizeof(float) * 16 options:MTLResourceStorageModeShared];
         if (!g_present_uv[i]) MDIE("failed to create present UV buffer[%d]", i);
         res_add(g_present_uv[i]);
     }
@@ -7093,14 +7093,164 @@ int mtl_display_hz(void) {
 static _Atomic uint64_t g_present_stall_ns;   // For unit tests: an extra pause before each present on the present thread (simulating a drawable that stays unavailable)
 static CAMetalLayer *g_present_layer_resident;
 void mtl_present_test_stall(uint64_t ns) { g_present_stall_ns = ns; }
+static id<MTLTexture> present_raw_src(id<MTLTexture> src);
+
+static pthread_mutex_t g_ss_fx_mu = PTHREAD_MUTEX_INITIALIZER;
+static __strong id<MTLTexture> g_ss_before_tex;
+static float g_ss_before_rect[4];
+static uint64_t g_ss_ripple_t0;
+static const uint64_t kSsRippleDurNs = 780000000ULL;
+static const uint64_t kSsRippleKeepNs = 200000000ULL;
+
+void mtl_ss_capture_preload_frame(id<MTLTexture> src, const int crop[4]) {
+    if (!src || !g_dev || !g_q || src.width == 0 || src.height == 0) return;
+    id<MTLTexture> raw = present_raw_src(src);
+    if (!raw) return;
+    NSUInteger cx = 0, cy = 0, cw = raw.width, ch = raw.height;
+    if (crop && crop[2] > 0 && crop[3] > 0 &&
+        (uint64_t)crop[0] + crop[2] <= raw.width &&
+        (uint64_t)crop[1] + crop[3] <= raw.height) {
+        cx = (NSUInteger)crop[0]; cy = (NSUInteger)crop[1];
+        cw = (NSUInteger)crop[2]; ch = (NSUInteger)crop[3];
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:raw.pixelFormat
+                                                                                  width:cw
+                                                                                 height:ch
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> copy = [g_dev newTextureWithDescriptor:td];
+    if (!copy) return;
+    id<MTLCommandBuffer> cb = [g_q commandBuffer];
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromTexture:raw
+           sourceSlice:0
+           sourceLevel:0
+          sourceOrigin:MTLOriginMake(cx, cy, 0)
+            sourceSize:MTLSizeMake(cw, ch, 1)
+             toTexture:copy
+      destinationSlice:0
+      destinationLevel:0
+     destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [b endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return;
+    res_add(copy);
+    res_commit();
+    float br[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+    if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { br[1] = 1.0f; br[3] = -1.0f; }
+    pthread_mutex_lock(&g_ss_fx_mu);
+    if (g_ss_before_tex) defer_obj_release(g_ss_before_tex);
+    g_ss_before_tex = copy;
+    memcpy(g_ss_before_rect, br, sizeof br);
+    pthread_mutex_unlock(&g_ss_fx_mu);
+}
+
+void mtl_ss_trigger_load_ripple(void) {
+    pthread_mutex_lock(&g_ss_fx_mu);
+    g_ss_ripple_t0 = now_ns();
+    if (!g_ss_ripple_t0) g_ss_ripple_t0 = 1;
+    pthread_mutex_unlock(&g_ss_fx_mu);
+}
+
+static id<MTLTexture> mtl_ss_ripple_params(float out_uv8[8], double aspect) {
+    memset(out_uv8, 0, sizeof(float) * 8);
+    pthread_mutex_lock(&g_ss_fx_mu);
+    uint64_t t0 = g_ss_ripple_t0;
+    if (!t0) {
+        pthread_mutex_unlock(&g_ss_fx_mu);
+        return nil;
+    }
+    uint64_t now = now_ns();
+    uint64_t dt = now > t0 ? (now - t0) : 0;
+    if (dt >= kSsRippleDurNs) {
+        if (dt >= kSsRippleDurNs + kSsRippleKeepNs) {
+            g_ss_ripple_t0 = 0;
+            if (g_ss_before_tex) { defer_obj_release(g_ss_before_tex); g_ss_before_tex = nil; }
+        }
+        pthread_mutex_unlock(&g_ss_fx_mu);
+        return nil;
+    }
+    float prog = (float)dt / (float)kSsRippleDurNs;
+    if (prog < 0.001f) prog = 0.001f;
+    id<MTLTexture> prev = g_ss_before_tex;
+    memcpy(out_uv8, g_ss_before_rect, sizeof(float) * 4);
+    out_uv8[4] = prog;
+    out_uv8[5] = (float)(aspect > 0.2 ? aspect : 16.0 / 9.0);
+    out_uv8[6] = prev ? 1.0f : 0.0f;
+    out_uv8[7] = 0.0f;
+    pthread_mutex_unlock(&g_ss_fx_mu);
+    return prev;
+}
+
 static void present_pipeline(MTLPixelFormat format) {
     if (!g_blit_pso || g_blit_fmt != format) {
         static const char *src_msl =
             "#include <metal_stdlib>\nusing namespace metal;\n"
             "struct V { float4 p [[position]]; float2 uv; };\n"
             "vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }\n"
-            "struct Crop { float4 rect; float4 edge; };\n"
-            "fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) { return t.sample(s, clamp(in.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw)); }\n";
+            "struct Crop { float4 rect; float4 edge; float4 brect; float4 fx; };\n"
+            "static float3 siri_palette(float a) {\n"
+            "  float3 c = 0.52 + 0.48 * cos(6.2831853 * (a + float3(0.00, 0.28, 0.58)));\n"
+            "  return pow(clamp(c, 0.0, 1.0), float3(0.85));\n"
+            "}\n"
+            "fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> prevT [[texture(1)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {\n"
+            "  float prog = c.fx.x;\n"
+            "  if (prog <= 0.0001 || prog >= 0.9999) { return t.sample(s, clamp(in.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw)); }\n"
+            "  float aspect = max(c.fx.y, 0.5);\n"
+            "  float hasPrev = c.fx.z;\n"
+            "  float2 p = in.uv - float2(0.5, 0.5);\n"
+            "  float2 pa = float2(p.x * aspect, p.y);\n"
+            "  float dist = length(pa);\n"
+            "  float maxR = length(float2(0.5 * aspect, 0.5));\n"
+            "  float2 dir = (dist > 1e-4) ? (pa / dist) : float2(0.0, 0.0);\n"
+            "  float2 dirUV = float2(dir.x / aspect, dir.y);\n"
+            "  float ease = 1.0 - pow(1.0 - prog, 2.35);\n"
+            "  float waveR = ease * (maxR + 0.32);\n"
+            "  float rel = dist - waveR;\n"
+            "  float envFront = exp(-(rel * rel) / 0.016);\n"
+            "  float behindMask = smoothstep(0.04, -0.04, rel) * exp(-max(-rel, 0.0) * 3.4);\n"
+            "  float decay = smoothstep(1.0, 0.10, prog);\n"
+            "  float env = (envFront * 0.95 + behindMask * 0.55) * decay;\n"
+            "  float phase = rel * 38.0;\n"
+            "  float slope = cos(phase) * env;\n"
+            "  float wobble = sin(dist * 26.0 - prog * 24.0) * exp(-dist * 1.4) * (1.0 - prog) * (1.0 - prog) * 0.30;\n"
+            "  float disp = (slope * 0.036 + wobble * 0.014);\n"
+            "  float borderSafe = smoothstep(0.0, 0.06, min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y)));\n"
+            "  float2 offR = dirUV * (disp * 1.32) * borderSafe;\n"
+            "  float2 offG = dirUV * (disp * 1.00) * borderSafe;\n"
+            "  float2 offB = dirUV * (disp * 0.68) * borderSafe;\n"
+            "  float2 uR = clamp((in.uv + offR) * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw);\n"
+            "  float2 uG = clamp((in.uv + offG) * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw);\n"
+            "  float2 uB = clamp((in.uv + offB) * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw);\n"
+            "  float3 afterCol = float3(t.sample(s, uR).r, t.sample(s, uG).g, t.sample(s, uB).b);\n"
+            "  float3 col = afterCol;\n"
+            "  if (hasPrev > 0.5) {\n"
+            "    float2 bmin = min(c.brect.xy, c.brect.xy + c.brect.zw) + float2(0.001);\n"
+            "    float2 bmax = max(c.brect.xy, c.brect.xy + c.brect.zw) - float2(0.001);\n"
+            "    float2 pR = clamp((in.uv + offR * 1.15) * c.brect.zw + c.brect.xy, bmin, bmax);\n"
+            "    float2 pG = clamp((in.uv + offG * 1.15) * c.brect.zw + c.brect.xy, bmin, bmax);\n"
+            "    float2 pB = clamp((in.uv + offB * 1.15) * c.brect.zw + c.brect.xy, bmin, bmax);\n"
+            "    float3 beforeCol = float3(prevT.sample(s, pR).r, prevT.sample(s, pG).g, prevT.sample(s, pB).b);\n"
+            "    float reveal = smoothstep(waveR + 0.085, waveR - 0.065, dist);\n"
+            "    col = mix(beforeCol, afterCol, reveal);\n"
+            "  }\n"
+            "  float ang = atan2(pa.y, pa.x) / 6.2831853;\n"
+            "  float3 siriWave = siri_palette(ang * 1.35 + prog * 1.10 - dist * 0.45);\n"
+            "  float crest = pow(abs(slope), 1.35) * smoothstep(0.0, 0.14, prog);\n"
+            "  col = mix(col, 1.0 - (1.0 - col) * (1.0 - siriWave * 0.72), clamp(crest * 0.62, 0.0, 0.58));\n"
+            "  float2 eDist = min(in.uv, 1.0 - in.uv);\n"
+            "  float edgeProx = min(eDist.x * aspect, eDist.y);\n"
+            "  float edgePulse = sin(prog * 3.14159265) * smoothstep(1.0, 0.18, prog);\n"
+            "  float innerGlow = exp(-edgeProx * 12.5) * 0.52 * edgePulse;\n"
+            "  float rimGlow   = exp(-edgeProx * 38.0) * 0.78 * edgePulse;\n"
+            "  float3 siriEdge = siri_palette(ang * 1.15 - prog * 1.35 + sin(ang * 12.566 + prog * 6.0) * 0.06);\n"
+            "  float glowW = clamp(innerGlow + rimGlow, 0.0, 0.82);\n"
+            "  col = mix(col, 1.0 - (1.0 - col) * (1.0 - siriEdge), glowW * 0.68);\n"
+            "  col += siriEdge * (rimGlow * 0.26);\n"
+            "  return float4(clamp(col, 0.0, 1.0), 1.0);\n"
+            "}\n";
         NSError *e = nil;
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(src_msl) options:nil error:&e];
         if (!lib) MDIE("present shader compile failed %s", e.localizedDescription.UTF8String);
@@ -7170,9 +7320,11 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
     [en setViewport:vp];
-    [en setRenderPipelineState:g_blit_pso]; [en setFragmentTexture:present_raw_src(src) atIndex:0]; [en setFragmentSamplerState:g_blit_samp atIndex:0];
-    float uv[8] = {(float)cx / src.width, (float)cy / src.height, (float)cw / src.width, (float)ch / src.height,
-                   (cx + 0.5f) / src.width, (cy + 0.5f) / src.height, (cx + cw - 0.5f) / src.width, (cy + ch - 0.5f) / src.height};
+    id<MTLTexture> rawSrc = present_raw_src(src);
+    [en setRenderPipelineState:g_blit_pso]; [en setFragmentTexture:rawSrc atIndex:0]; [en setFragmentTexture:rawSrc atIndex:1]; [en setFragmentSamplerState:g_blit_samp atIndex:0];
+    float uv[16] = {(float)cx / src.width, (float)cy / src.height, (float)cw / src.width, (float)ch / src.height,
+                    (cx + 0.5f) / src.width, (cy + 0.5f) / src.height, (cx + cw - 0.5f) / src.width, (cy + ch - 0.5f) / src.height,
+                    0, 0, 0, 0, 0, 0, 0, 0};
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }   // lower-left origin: the window image is stored bottom-up
     [en setFragmentBytes:uv length:sizeof uv atIndex:0];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -7200,13 +7352,17 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
     if (!en) { MLOG("[RED] failed to create the M4 present render encoder"); return 0; }
     [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
-    [en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
-    [g_present_args setTexture:present_raw_src(src).gpuResourceID atIndex:0];
-    [g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
+    id<MTLTexture> rawSrc = present_raw_src(src);
     float *uv = g_present_uv[uv_i].contents;
     uv[0] = (float)cx / src.width; uv[1] = (float)cy / src.height; uv[2] = (float)cw / src.width; uv[3] = (float)ch / src.height;
     uv[4] = (cx + 0.5f) / src.width; uv[5] = (cy + 0.5f) / src.height; uv[6] = (cx + cw - 0.5f) / src.width; uv[7] = (cy + ch - 0.5f) / src.height;
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }   // lower-left origin: the window image is stored bottom-up
+    double vp_aspect = (vp.height > 0.0) ? (vp.width / vp.height) : (16.0 / 9.0);
+    id<MTLTexture> prevTex = mtl_ss_ripple_params(uv + 8, vp_aspect);
+    [en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
+    [g_present_args setTexture:rawSrc.gpuResourceID atIndex:0];
+    [g_present_args setTexture:(prevTex ? prevTex : rawSrc).gpuResourceID atIndex:1];
+    [g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
     [g_present_args setAddress:g_present_uv[uv_i].gpuAddress atIndex:0];
     [en setViewport:vp]; [en setRenderPipelineState:g_blit_pso];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

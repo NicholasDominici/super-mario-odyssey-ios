@@ -23,6 +23,8 @@ extern int dm_nvn_hle_ss_save(uint8_t **buf_out, size_t *len_out);
 extern int dm_nvn_hle_ss_restore(const uint8_t *buf, size_t len, uint64_t saved_img_lo, uint64_t saved_img_hi, int64_t img_delta);
 extern void mtl_ss_device_and_queue(id<MTLDevice> *dev_out, id<MTLCommandQueue> *q_out);
 extern void mtl_ss_invalidate_after_restore(void);
+extern void mtl_ss_capture_preload_frame(id<MTLTexture> src, const int crop[4]);
+extern void mtl_ss_trigger_load_ripple(void);
 
 // Track the most recently presented swapchain texture for synchronous thumbnail capture.
 static pthread_mutex_t g_pres_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -290,7 +292,18 @@ dm_ss_gpu_t *dm_nvn_ss_capture(uint32_t *tex_count_out, uint64_t *raw_bytes_out,
 }
 
 int dm_nvn_ss_restore(const dm_ss_gpu_t *g, int is_cold_boot, uint64_t saved_img_lo, uint64_t saved_img_hi, int64_t img_delta) {
-    if (!g) { mtl_ss_invalidate_after_restore(); return 1; }
+    // Snapshot the currently displayed frame before restoring GPU state so the present shader
+    // can ripple-refract smoothly from the pre-load screen into the restored state.
+    {
+        pthread_mutex_lock(&g_pres_mu);
+        id<MTLTexture> prev_tex = g_last_pres_tex;
+        int has_crop = g_last_pres_has_crop;
+        int prev_crop[4];
+        memcpy(prev_crop, g_last_pres_crop, sizeof prev_crop);
+        pthread_mutex_unlock(&g_pres_mu);
+        if (prev_tex) mtl_ss_capture_preload_frame(prev_tex, has_crop ? prev_crop : NULL);
+    }
+    if (!g) { mtl_ss_invalidate_after_restore(); mtl_ss_trigger_load_ripple(); return 1; }
     @autoreleasepool {
         id<MTLDevice> dev = nil;
         id<MTLCommandQueue> q = nil;
@@ -360,6 +373,7 @@ int dm_nvn_ss_restore(const dm_ss_gpu_t *g, int is_cold_boot, uint64_t saved_img
             }
         }
         mtl_ss_invalidate_after_restore();
+        mtl_ss_trigger_load_ripple();
         return 1;
     }
 }
