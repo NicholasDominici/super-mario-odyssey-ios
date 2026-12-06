@@ -7869,9 +7869,10 @@ int mtl_ss_restore_registries(const uint8_t *buf, size_t len, int is_cold_boot) 
         }
     }
 
-    // 2. On cold boot, clear stale title-screen texture/alias caches while preserving external
-    //    swapchain textures (serial >= 1<<62) so saved textures/serials re-populate cleanly.
-    if (is_cold_boot) {
+    // 2. Always clear stale texture/alias caches (both cold-boot AND same-session scene transitions
+    //    like interior -> exterior!) while preserving external swapchain textures (serial >= 1<<62),
+    //    so saved VRAM textures and packaged textures re-populate cleanly with zero stale lighting/cubemaps.
+    {
         pthread_mutex_lock(&g_smu);
         uint64_t ext_k[32];
         void *ext_v[32];

@@ -144,9 +144,8 @@ static void collect_gpu_tex_cb(id<MTLTexture> tex, const void *ak_bytes, size_t 
     if (!tex || tex.parentTexture || tex.buffer) return;   // skip views & buffer-backed (already covered by guest RAM)
     if (tex.storageMode == MTLStorageModeMemoryless) return;
     if (tex.sampleCount > 1) return;                       // MSAA render targets are transient
-    MTLTextureUsage u = tex.usage;
-    // Capture textures the GPU can write to (render targets, compute/storage images)
-    if (!(u & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite))) return;
+    // Capture ALL non-memoryless private/shared textures in g_alias (including RenderTarget,
+    // ShaderWrite, and CopyTextureToTexture-populated cubemaps/lightmaps whose usage may only be ShaderRead!)
     if (pf_bpp(tex.pixelFormat) == 0) return;
     if (tex.width == 0 || tex.height == 0) return;
     if (ak_len > SS_MAX_ALIAS_KEY) return;
@@ -316,7 +315,9 @@ int dm_nvn_ss_restore(const dm_ss_gpu_t *g, int is_cold_boot, uint64_t saved_img
             for (int i = 0; i < g->n_tex; i++) {
                 const ss_gpu_tex_t *rec = &g->texs[i];
                 if (!rec->lz4_data) continue;
-                id<MTLTexture> target = (!is_cold_boot && rec->tex) ? rec->tex : mtl_ss_ensure_vram_tex(rec->alias_key, rec->alias_key_len, rec->serial);
+                // Always resolve/re-register through g_alias & g_by_serial (even on same-session loads!)
+                // so scene transitions (e.g. interior -> exterior) never blit into an evicted orphan MTLTexture.
+                id<MTLTexture> target = rec->alias_key_len ? mtl_ss_ensure_vram_tex(rec->alias_key, rec->alias_key_len, rec->serial) : (!is_cold_boot ? rec->tex : nil);
                 if (!target) continue;
                 if (target.width != rec->width || target.height != rec->height || target.depth != rec->depth ||
                     target.mipmapLevelCount != rec->mip_count || tex_slice_count(target) != rec->slice_count) {
