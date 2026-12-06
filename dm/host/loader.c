@@ -243,6 +243,25 @@ static unsigned relr_apply(module_t *m, uint64_t relr, uint64_t relrsz, uint64_t
     return n;
 }
 
+// Host/HLE/libc/stub relocation slots recorded at load time so cold-boot save-state loads can
+// restore exact live host pointers (even across ASLR slide changes or device reboots).
+typedef struct { uint64_t *slot; uint64_t val; } host_reloc_t;
+static host_reloc_t *g_host_relocs;
+static size_t g_nhost_reloc, g_cap_host_reloc;
+static void record_host_reloc(uint64_t *slot, uint64_t val) {
+    if (!val || module_of((const void *)val)) return;
+    if (g_nhost_reloc == g_cap_host_reloc) {
+        size_t nc = g_cap_host_reloc ? g_cap_host_reloc * 2 : 512;
+        g_host_relocs = realloc(g_host_relocs, nc * sizeof *g_host_relocs);
+        if (!g_host_relocs) die("host_reloc realloc");
+        g_cap_host_reloc = nc;
+    }
+    g_host_relocs[g_nhost_reloc++] = (host_reloc_t){ slot, val };
+}
+void loader_reapply_host_relocs(void) {
+    for (size_t i = 0; i < g_nhost_reloc; i++) *g_host_relocs[i].slot = g_host_relocs[i].val;
+}
+
 static void relocate(module_t *m) {
     uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0, relr = 0, relrsz = 0;
     for (const Elf64_Dyn *d = m->dyn; d->d_tag; d++) switch (d->d_tag) {
@@ -280,8 +299,8 @@ static void relocate(module_t *m) {
             int weak0 = !v && !s->st_shndx && ELF64_ST_BIND(s->st_info) == STB_WEAK && !guest_sym(nm) && !hle_implements(nm);
             if (weak0 && nweak0++ < 8) LOG("%s: undefined weak %s bound to 0", m->name, nm);
             if (!v && !weak0) v = resolve_sym(m, nm);
-            if (type == R_AARCH64_JUMP_SLOT) { *where = v; cnt[2]++; }
-            else { *where = v + r->r_addend; cnt[1]++; }       // ABS64 / GLOB_DAT
+            if (type == R_AARCH64_JUMP_SLOT) { *where = v; record_host_reloc(where, v); cnt[2]++; }
+            else { uint64_t val = v + r->r_addend; *where = val; record_host_reloc(where, val); cnt[1]++; }       // ABS64 / GLOB_DAT
         }
     LOG("%s: reloc relative=%d relr=%u abs/glob=%d jump=%d%s", m->name, cnt[0], nrelr, cnt[1], cnt[2], nint ? " (some bound to an earlier module's definition)" : "");
     if (nint > 8) LOG("%s: %d bound to an earlier module's definition in all", m->name, nint);
@@ -347,6 +366,15 @@ static void remap_at(module_t *m, vm_address_t to, const void *from, unsigned lo
     if ((cur & need) != need) die("%s permissions after vm_remap %#x, missing %#x", m->name, cur, need);
 }
 #define IMAGE_MH (&_mh_execute_header)
+// On iOS ARM64 with extended virtual addressing, the open jumbo VA range starts at
+// 0x7000000000 (where g_as lives: 0x7000000000..0x7180000000). Place modules at fixed
+// deterministic bases starting at 0x7200000000 (fallback 0x7300000000, then app-space
+// 0x150000000 / 0x160000000 below dyld shared cache) so module addresses match bit-for-bit
+// across cold-boot launches for cross-session save state resume.
+static uintptr_t g_mod_bases[] = { 0x7200000000ULL, 0x7300000000ULL, 0x7400000000ULL, 0x150000000ULL, 0x160000000ULL };
+static int g_mod_region_idx = -1;
+static uintptr_t g_mod_cursor = 0;
+
 static void map_image(module_t *m, const char *dir) {
     (void)dir;
     char sx0[17], sx1[17], dm[17]; snprintf(sx0, sizeof sx0, "__dm%sx0", m->name); snprintf(sx1, sizeof sx1, "__dm%sx1", m->name); snprintf(dm, sizeof dm, "__DM%sW", m->name);
@@ -360,8 +388,31 @@ static void map_image(module_t *m, const char *dir) {
     m->size = front ? m->image_size : m->patch_off + z1;
     uint64_t pre = front ? (uint64_t)-m->patch_off : 0;
     if (front) m->patch_len = z1;
+    vm_size_t total = (vm_size_t)(pre + m->size);
+    vm_size_t step = (total + 0xFFFFFFULL) & ~0xFFFFFFULL;
     vm_address_t base = 0;
-    if (vm_allocate(mach_task_self(), &base, pre + m->size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) die("%s failed to reserve %#llx bytes of address space", m->name, (unsigned long long)(pre + m->size));
+    kern_return_t kr = KERN_FAILURE;
+    if (g_mod_region_idx >= 0) {
+        base = (vm_address_t)g_mod_cursor;
+        kr = vm_allocate(mach_task_self(), &base, total, VM_FLAGS_FIXED);
+        if (kr == KERN_SUCCESS) g_mod_cursor += step;
+    }
+    if (kr != KERN_SUCCESS) {
+        for (int i = 0; i < (int)(sizeof(g_mod_bases) / sizeof(g_mod_bases[0])); i++) {
+            base = (vm_address_t)g_mod_bases[i];
+            kr = vm_allocate(mach_task_self(), &base, total, VM_FLAGS_FIXED);
+            if (kr == KERN_SUCCESS) {
+                g_mod_region_idx = i;
+                g_mod_cursor = (uintptr_t)base + step;
+                break;
+            }
+        }
+    }
+    if (kr != KERN_SUCCESS) {
+        base = 0;
+        if (vm_allocate(mach_task_self(), &base, total, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
+            die("%s failed to reserve %#llx bytes of address space", m->name, (unsigned long long)total);
+    }
     base += pre;
     remap_at(m, base, x0, z0, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
     remap_at(m, base + z0, w, zw, TRUE, VM_PROT_READ | VM_PROT_WRITE);
@@ -380,6 +431,19 @@ static uint8_t *slurp(const char *path, size_t *n) {
 
 // Seal the code area immediately after copying into anonymous pages (16 KB pages): [0, text_end) and the patch area are read-only+execute, and from then on any write to the code area crashes on the spot;
 // what lies between (ro and data on the same page can only go together) is writable
+#include <mach/mach.h>
+static uint8_t *map_fixed_or_any(size_t total) {
+    static uintptr_t cursor = 0x7200000000ULL;
+    size_t step = (total + 0xFFFFFFULL) & ~0xFFFFFFULL;
+    vm_address_t req = (vm_address_t)cursor;
+    if (vm_allocate(mach_task_self(), &req, total, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+        cursor += step;
+        return (uint8_t *)req;
+    }
+    void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return (uint8_t *)p;
+}
+
 static void map_image(module_t *m, const char *dir) {
     char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
     size_t sz; uint8_t *raw = slurp(path, &sz);
@@ -389,7 +453,7 @@ static void map_image(module_t *m, const char *dir) {
         if (sz < fl) die("%s is shorter than FILE_IMAGE_LEN %#llx", path, (unsigned long long)fl);
         m->size = m->image_size; m->patch_len = (sz - fl + 0x3FFF) & ~0x3FFFull;
         if (m->patch_len > pre) die("%s patch area of %#llx bytes does not fit in the %#llx before the base", path, (unsigned long long)m->patch_len, (unsigned long long)pre);
-        uint8_t *a = mmap(NULL, pre + m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t *a = map_fixed_or_any(pre + m->size);
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
         m->base = a + pre;
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - fl); free(raw); install_key_page(m);
@@ -400,7 +464,7 @@ static void map_image(module_t *m, const char *dir) {
         return;
     }
     m->size = (sz + 0x3FFF) & ~0x3FFFull;
-    m->base = mmap(NULL, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    m->base = map_fixed_or_any(m->size);
     if (m->base == MAP_FAILED) die("%s mmap", m->name);
     memcpy(m->base, raw, sz); free(raw); install_key_page(m);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;

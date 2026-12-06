@@ -5,14 +5,46 @@
 // Self-test DM_GUEST_SPAWN_TEST=1: before guest_main enters nnMain, start one thread that does "SDK malloc/free + lock an nn::os mutex and check that the owner is itself", and report the result after WaitThread finishes.
 #include "hle.h"
 #include <stdatomic.h>
+#include <sys/mman.h>
 #include <unistd.h>
 typedef int (*create_fn)(void *tt, void (*fn)(void *), void *arg, void *stack, size_t size, int prio);
 typedef void (*tt_fn)(void *tt);
 static void *need(const char *n) { void *p = guest_sym(n); if (!p) die("host guest thread: missing symbol %s", n); return p; }
-// an entry shim: first register the thread as host-created (hle_thread.c dm_yield_to_core_peers does not wait for them), then run fn
+// an entry shim: first register the thread as host-created (hle_thread.c dm_yield_to_core_peers does not wait for them),
+// detach its TLS/TLR from the fixed guest TLS arena, and run fn on a private host stack outside g_stack so save-state
+// memory restores can never clobber a paused host helper (e.g. audren render_main) on same-session or cold-boot load.
 typedef struct { void (*fn)(void *); void *arg; } spawn_arg;
 void dm_thread_mark_host(void);
-static void spawn_tramp(void *p) { spawn_arg a = *(spawn_arg *)p; free(p); dm_thread_mark_host(); a.fn(a.arg); }
+void dm_tls_detach_host_thread(void);
+__attribute__((noinline, naked)) static void call_on_host_stack(void *sp_top, void (*fn)(void *), void *arg) {
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-16]!\n"
+        "mov x9, sp\n"
+        "and x0, x0, #~15\n"
+        "mov sp, x0\n"
+        "stp x9, xzr, [sp, #-16]!\n"
+        "mov x16, x1\n"
+        "mov x0, x2\n"
+        "blr x16\n"
+        "ldr x9, [sp]\n"
+        "mov sp, x9\n"
+        "ldp x29, x30, [sp], #16\n"
+        "ret\n"
+    );
+}
+static void spawn_tramp(void *p) {
+    spawn_arg a = *(spawn_arg *)p; free(p);
+    dm_thread_mark_host();
+    dm_tls_detach_host_thread();
+    const size_t hsz = 256u << 10;
+    uint8_t *hs = mmap(NULL, hsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (hs != MAP_FAILED) {
+        call_on_host_stack(hs + hsz - 64, a.fn, a.arg);
+        munmap(hs, hsz);
+    } else {
+        a.fn(a.arg);
+    }
+}
 void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size) {
     spawn_arg *sa = malloc(sizeof *sa); if (!sa) die("host guest thread: allocation failed"); sa->fn = fn; sa->arg = arg; fn = spawn_tramp; arg = sa;
     stack_size = (stack_size + 0xfff) & ~(size_t)0xfff;

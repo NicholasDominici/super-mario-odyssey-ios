@@ -16,6 +16,7 @@
 #define DM_TEST_REAL_CTX 1
 #endif
 #include "../hle_os.c"
+#include "../hle_bigstack.c"
 #include "../hle_thread.c"
 #include "../hle_savestate.c"
 #include <assert.h>
@@ -37,6 +38,13 @@ static uint8_t *g_test_heap;
 static size_t g_test_heap_sz = 4 * 1024 * 1024;   // 4 MiB
 static uint8_t *g_test_stack;
 static size_t g_test_stack_sz = 256 * 1024;       // 256 KiB
+
+int dm_guest_as_contains(uintptr_t a) {
+    return (g_test_stack && a >= (uintptr_t)g_test_stack && a < (uintptr_t)g_test_stack + g_test_stack_sz) ||
+           (g_test_heap && a >= (uintptr_t)g_test_heap && a < (uintptr_t)g_test_heap + g_test_heap_sz);
+}
+uintptr_t dm_svc_as_base(void) { return (uintptr_t)g_test_heap; }
+size_t dm_svc_as_size(void) { return g_test_heap_sz; }
 
 int dm_svc_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans) {
     int n = 0;
@@ -107,7 +115,54 @@ static thr_t *spawn_test_worker(void *(*fn)(void *)) {
     return t;
 }
 
-// Guest entry running on g_test_stack so guest stack restoration is exercised for real!
+// Call dm_ss_save_now / stack-clobbering helper through the real _dm_bigstack_enter trampoline,
+// mimicking h_nvnQueuePresentTexture running on the 512 KiB host bigstack!
+extern void dm_bigstack_enter(void);
+
+__attribute__((noinline, no_stack_protector))
+static int bigstack_save_impl(int slot, const uint8_t *thumb, int w, int h) {
+    // Verify we actually switched off g_test_stack onto dm_bigstack!
+    volatile uint8_t probe = 0x5A;
+    uintptr_t cur_sp = (uintptr_t)&probe;
+    uintptr_t bs_top = dm_bigstack_current_top();
+    assert(bs_top != 0 && cur_sp < bs_top && (bs_top - cur_sp) < (512u << 10));
+    return dm_ss_save_now(slot, thumb, w, h);
+}
+
+__attribute__((noinline))
+static int call_on_bigstack_save(int slot, const uint8_t *thumb, int w, int h) {
+    register int r0 __asm__("x0") = slot;
+    register const uint8_t *r1 __asm__("x1") = thumb;
+    register int r2 __asm__("x2") = w;
+    register int r3 __asm__("x3") = h;
+    register void *r16 __asm__("x16") = (void *)bigstack_save_impl;
+    __asm__ volatile(
+        "bl _dm_bigstack_enter\n"
+        : "+r"(r0)
+        : "r"(r1), "r"(r2), "r"(r3), "r"(r16)
+        : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "x30", "memory");
+    return r0;
+}
+
+__attribute__((noinline))
+static void bigstack_clobber_impl(int depth) {
+    volatile uint8_t trash[2048];
+    memset((void *)trash, 0xCC ^ (depth & 0xFF), sizeof trash);
+    if (depth > 0) bigstack_clobber_impl(depth - 1);
+}
+
+__attribute__((noinline))
+static void call_on_bigstack_clobber(int depth) {
+    register int r0 __asm__("x0") = depth;
+    register void *r16 __asm__("x16") = (void *)bigstack_clobber_impl;
+    __asm__ volatile(
+        "bl _dm_bigstack_enter\n"
+        : "+r"(r0)
+        : "r"(r16)
+        : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "x30", "memory");
+}
+
+// Guest entry running on g_test_stack so guest stack + host bigstack restoration are exercised for real!
 static volatile int g_phase = 0;
 static volatile int g_loads_done = 0;
 static uint64_t g_saved_ns_slot1 = 0;
@@ -155,7 +210,8 @@ static void run_guest_scenario(void *unused) {
     for (int i = 0; i < 32 * 20; i++) { thumb[i*4+0] = 220; thumb[i*4+1] = 30; thumb[i*4+2] = 40; thumb[i*4+3] = 255; }
 
     g_saved_ns_slot1 = guest_ns();
-    int rc = dm_ss_save_now(1, thumb, 32, 20);
+    // Save Slot 1 through the REAL host bigstack trampoline (exact same path as h_nvnQueuePresentTexture!)
+    int rc = call_on_bigstack_save(1, thumb, 32, 20);
     assert(rc == 1 || rc == 2);
 
     if (rc == 1) {
@@ -167,6 +223,9 @@ static void run_guest_scenario(void *unused) {
         assert(info.thread_count >= 2);
         assert(info.thumb_path[0] != 0 && access(info.thumb_path, R_OK) == 0);
 
+        // Thoroughly clobber dm_bigstack (16 KB of 0xCC) to reproduce the exact crash that caused __stack_chk_fail!
+        call_on_bigstack_clobber(8);
+
         // Now mutate EVERYTHING: heap, zero region, local stack variable, kernel event, guest clock, spawn extra thread!
         local_counter = 999;
         for (size_t i = 0; i < g_test_heap_sz / 4; i++) hp[i] = 0xDEADBEEFu ^ (uint32_t)i;
@@ -177,10 +236,11 @@ static void run_guest_scenario(void *unused) {
         while (!atomic_load(&g_extra_alive)) usleep(500);
         usleep(60000);   // let guest clock advance 60ms
 
-        // Save Slot 2 at mutated state
-        int rc2 = dm_ss_save_now(2, thumb, 32, 20);
+        // Save Slot 2 at mutated state (also on bigstack!)
+        int rc2 = call_on_bigstack_save(2, thumb, 32, 20);
         assert(rc2 == 1 || rc2 == 2);
         if (rc2 == 1) {
+            call_on_bigstack_clobber(8);
             // Hop back to Slot 1! (This never returns here — it teleports to rc == 2 above!)
             g_phase = 1;
             dm_ss_load_now(1);
@@ -190,8 +250,13 @@ static void run_guest_scenario(void *unused) {
             assert(local_counter == 999);
             assert(hp[0] == (0xDEADBEEFu ^ 0u));
             assert(hp[(3 * 1024 * 1024) / 4] == (0xDEADBEEFu ^ (uint32_t)((3 * 1024 * 1024) / 4)));
+            // Phase 3: Evict Slot 1 from RAM so dm_ss_load_now(1) MUST deserialize slot_01/state.bin from disk (cold-boot test!)
+            dm_ss_evict_ram_for_test(1);
+            dm_ss_slot_info_t disk_info;
+            assert(dm_ss_get_slot_info(1, &disk_info) == 1);
+            assert(disk_info.occupied == 1 && disk_info.live_session == 1);
+            call_on_bigstack_clobber(8);
             g_phase = 3;
-            // Hop back to Slot 1 one final time!
             dm_ss_load_now(1);
             assert(0);
         }

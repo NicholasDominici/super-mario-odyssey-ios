@@ -36,6 +36,8 @@ typedef struct {
     _Atomic uint64_t cb_n;             // device callbacks of this output (the watchdog's evidence that the device still plays it)
     uint64_t wd_n, wd_t;               // watchdog: callback count last seen and when it last moved (under g_aos_lock)
     int stalled, retry_ms; uint64_t retry_at;   // the device stopped calling back (or would not start): the silent sink stands in and the watchdog retries the AudioUnit at retry_at, backing off
+    const void *guest_key;             // guest AudioOut* key in objmap (NULL for host-internal dm_pcmout_open)
+    int is_host;
 } aout;
 
 // Registry of open outputs: suspended / resumed all at once by the front-end lifecycle (going to background).
@@ -45,7 +47,29 @@ typedef struct {
 static aout *g_aos[AOMAX];
 static pthread_mutex_t g_aos_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_suspended;
-static aout *ao(const void *g) { aout *a = objmap_get(g); if (!a) die("AudioOut %p was not created by the host", g); return a; }
+static _Atomic int g_au_ss_mute, g_au_ss_in_pull;
+static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *param, void *lr);
+static aout *ao(const void *g) {
+    aout *a = objmap_get(g);
+    if (!a) {
+        // After a cold-boot save state restore, lazily rebind to an existing guest AudioOut or open a fresh 2ch output.
+        pthread_mutex_lock(&g_aos_lock);
+        for (int i = 0; i < AOMAX; i++) if (g_aos[i] && !g_aos[i]->is_host) { a = g_aos[i]; break; }
+        pthread_mutex_unlock(&g_aos_lock);
+        if (a) {
+            objmap_put(g, a);
+            a->guest_key = g;
+            LOG("savestate audio: rebound AudioOut %p to existing output #%d", g, a->id);
+        } else {
+            uint8_t param[8] = {0}; *(uint16_t *)(param + 4) = 2;
+            LOG("savestate audio: lazily opening default AudioOut for %p after cold-boot restore", g);
+            au_open_at((void *)g, NULL, NULL, param, NULL);
+            a = objmap_get(g);
+            if (!a) die("AudioOut %p was not created by the host", g);
+        }
+    }
+    return a;
+}
 // the call site as "module+offset"; "host" when the host itself calls (in-process audio renderer)
 static const char *site(void *lr, char *buf, size_t n) {
     module_t *m = lr ? module_of(lr) : NULL;
@@ -82,6 +106,12 @@ static void *event_notify(void *p) {
 
 // Take n bytes from the pending queue and hand them to the output side; once a whole block has played, move it to released and notify the ordinary thread.
 static void pull(aout *a, uint8_t *dst, uint64_t n) {
+    if (atomic_load_explicit(&g_au_ss_mute, memory_order_acquire)) { memset(dst, 0, n); return; }
+    atomic_fetch_add_explicit(&g_au_ss_in_pull, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&g_au_ss_mute, memory_order_seq_cst)) {
+        atomic_fetch_sub_explicit(&g_au_ss_in_pull, 1, memory_order_release);
+        memset(dst, 0, n); return;
+    }
     int released = 0;
     uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_relaxed);
     while (n) {
@@ -108,6 +138,7 @@ static void pull(aout *a, uint8_t *dst, uint64_t n) {
         if (a->event) notify_release(a);   // the notify thread only signals the guest's event: outputs without one (the host's renderer output, games that poll) need no wake-up
         if (a->rel_sem) dispatch_semaphore_signal(a->rel_sem);
     }
+    atomic_fetch_sub_explicit(&g_au_ss_in_pull, 1, memory_order_release);
 }
 
 static _Atomic uint64_t g_render_calls;   // Cumulative sound card callbacks (lifecycle verification: must keep growing after resume)
@@ -240,6 +271,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     pthread_create(&a->notify_th, NULL, event_notify, a);
     if (ev) hle_bind_system_event(ev, 1);   // Buffer release event: bind a kernel event on the guest thread (auto-clear), afterwards signaled by the audio thread
     objmap_put(g, a);
+    a->guest_key = g;
     pthread_mutex_lock(&g_aos_lock);
     int slot = -1; for (int i = 0; i < AOMAX; i++) if (!g_aos[i]) { slot = i; break; }
     if (slot < 0) die("more than %d AudioOuts open at once", AOMAX);
@@ -339,7 +371,10 @@ HLE_FORCE("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", "get a play
 void *dm_pcmout_open(int ch) {
     void *key = calloc(1, 64); uint8_t param[8] = {0}; *(uint16_t *)(param + 4) = (uint16_t)ch;
     if (au_open_at(key, NULL, "AudioRenderer", param, NULL)) die("host PCM output cannot be opened");
-    ao(key)->rel_sem = dispatch_semaphore_create(0);
+    aout *a = ao(key);
+    a->is_host = 1;
+    a->guest_key = NULL;
+    a->rel_sem = dispatch_semaphore_create(0);
     return key;
 }
 // Wait until the output releases a block, at most ms milliseconds (spurious returns are fine: the caller checks dm_pcmout_released again)
@@ -382,4 +417,101 @@ void dm_audio_reset(void) {
     }
     LOG("audio outputs set up again after the media services reset");
     pthread_mutex_unlock(&g_aos_lock);
+}
+
+// ---------- Save state audio quiesce + AudioOut serialization ----------
+typedef struct {
+    uint64_t guest_key;
+    uint64_t event_ptr;
+    int32_t ch;
+    int32_t state;
+    uint32_t q_cnt;
+    uint32_t rel_cnt;
+    uint64_t pos;
+    uint64_t q[QMAX];
+    uint64_t rel[RELMAX];
+} ss_aout_rec_t;
+
+void dm_audio_ss_pause(int on) {
+    atomic_store_explicit(&g_au_ss_mute, on ? 1 : 0, memory_order_seq_cst);
+    if (on) {
+        while (atomic_load_explicit(&g_au_ss_in_pull, memory_order_acquire) > 0) {
+            struct timespec ts = {0, 100000};
+            nanosleep(&ts, NULL);
+        }
+    }
+}
+
+int dm_audio_ss_save(uint8_t **buf_out, size_t *len_out) {
+    if (buf_out) *buf_out = NULL;
+    if (len_out) *len_out = 0;
+    pthread_mutex_lock(&g_aos_lock);
+    ss_aout_rec_t recs[AOMAX];
+    uint32_t n = 0;
+    for (int i = 0; i < AOMAX; i++) {
+        aout *a = g_aos[i];
+        if (!a || a->is_host || !a->guest_key) continue;
+        ss_aout_rec_t *r = &recs[n++];
+        memset(r, 0, sizeof *r);
+        r->guest_key = (uint64_t)(uintptr_t)a->guest_key;
+        r->event_ptr = (uint64_t)(uintptr_t)a->event;
+        r->ch = a->ch;
+        r->state = atomic_load_explicit(&a->state, memory_order_acquire);
+        r->pos = a->pos;
+        uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_acquire);
+        uint32_t qt = atomic_load_explicit(&a->q_tail, memory_order_acquire);
+        uint32_t qn = qt - qh; if (qn > QMAX) qn = QMAX;
+        r->q_cnt = qn;
+        for (uint32_t k = 0; k < qn; k++) r->q[k] = (uint64_t)(uintptr_t)a->q[(qh + k) & (QMAX - 1)];
+        uint32_t rh = atomic_load_explicit(&a->rel_head, memory_order_acquire);
+        uint32_t rt = atomic_load_explicit(&a->rel_tail, memory_order_acquire);
+        uint32_t rn = rt - rh; if (rn > RELMAX) rn = RELMAX;
+        r->rel_cnt = rn;
+        for (uint32_t k = 0; k < rn; k++) r->rel[k] = (uint64_t)(uintptr_t)a->rel[(rh + k) & (RELMAX - 1)];
+    }
+    pthread_mutex_unlock(&g_aos_lock);
+    size_t sz = 4 + (size_t)n * sizeof(ss_aout_rec_t);
+    uint8_t *buf = malloc(sz);
+    if (!buf) return 0;
+    memcpy(buf, &n, 4);
+    if (n) memcpy(buf + 4, recs, (size_t)n * sizeof(ss_aout_rec_t));
+    *buf_out = buf; *len_out = sz;
+    return 1;
+}
+
+int dm_audio_ss_restore(const uint8_t *buf, size_t len) {
+    if (!buf || len < 4) return 1;
+    uint32_t n = 0;
+    memcpy(&n, buf, 4);
+    if (n > AOMAX || 4 + (size_t)n * sizeof(ss_aout_rec_t) > len) return 0;
+    const ss_aout_rec_t *recs = (const ss_aout_rec_t *)(buf + 4);
+    for (uint32_t i = 0; i < n; i++) {
+        const ss_aout_rec_t *r = &recs[i];
+        void *gk = (void *)(uintptr_t)r->guest_key;
+        void *ev = (void *)(uintptr_t)r->event_ptr;
+        aout *a = objmap_get(gk);
+        if (!a) {
+            uint8_t param[8] = {0};
+            *(uint16_t *)(param + 4) = (uint16_t)(r->ch > 0 ? r->ch : 2);
+            // Event is already bound in restored g_se; pass NULL to au_open_at so we don't re-bind, then set a->event.
+            au_open_at(gk, NULL, "RestoredAudioOut", param, NULL);
+            a = objmap_get(gk);
+            if (!a) continue;
+        }
+        a->event = ev;
+        pthread_mutex_lock(&a->m);
+        uint32_t qn = r->q_cnt <= QMAX ? r->q_cnt : QMAX;
+        for (uint32_t k = 0; k < qn; k++) a->q[k] = (gbuf *)(uintptr_t)r->q[k];
+        atomic_store_explicit(&a->q_head, 0, memory_order_release);
+        atomic_store_explicit(&a->q_tail, qn, memory_order_release);
+        uint32_t rn = r->rel_cnt <= RELMAX ? r->rel_cnt : RELMAX;
+        for (uint32_t k = 0; k < rn; k++) a->rel[k] = (gbuf *)(uintptr_t)r->rel[k];
+        atomic_store_explicit(&a->rel_head, 0, memory_order_release);
+        atomic_store_explicit(&a->rel_tail, rn, memory_order_release);
+        a->pos = r->pos;
+        pthread_mutex_unlock(&a->m);
+        if (r->state == STATE_STARTED) au_start_at(gk, NULL);
+        else au_stop_at(gk, NULL);
+    }
+    return 1;
 }

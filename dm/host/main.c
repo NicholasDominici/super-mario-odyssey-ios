@@ -13,7 +13,11 @@ static void *req(const char *n){ void *p=guest_sym(n); if(!p) die("missing symbo
 // Game arguments: argv[0] is fixed to "game", and whatever follows "--" is appended as is (on a real device nn::init takes them from the process argument area and hands them to the SDK through SetHostArgc/Argv)
 static char *g_argv[64] = {"game"}; static int g_argc = 1;
 
-static void guest_main(void) {
+void *dm_svc_main_stack_top(void);
+__attribute__((noreturn)) void dm_stack_call(void *stack_top, void (*fn)(void *), void *arg);
+
+static void guest_main_on_stack(void *unused) {
+    (void)unused;
     guest_thread_init();
     guest_gate_stack(0);
     { void dm_oodle_serve_maybe(void); dm_oodle_serve_maybe(); }   // DM_OODLE_SERVE tool mode: the game's own Oodle decoder over stdin / stdout (hle_oodle.c, exits when the input ends)
@@ -35,6 +39,13 @@ static void guest_main(void) {
     { void dm_oodle_job_maybe(void); dm_oodle_job_maybe(); }   // DM_OODLE_JOB: decode a job file with the game's own Oodle and exit (hle_oodle.c, for the offline shader tools)
     LOG(">>> nnMain"); ((fn0)req("nnMain"))();
     LOG("nnMain returned");
+    exit(0);
+}
+
+static void guest_main(void) {
+    // Run the guest main thread on a fixed-address 8 MiB stack (0x7240000000 on iOS)
+    // so save states capture & restore its stack frames bit-for-bit across same-session and cold-boot loads.
+    dm_stack_call(dm_svc_main_stack_top(), guest_main_on_stack, NULL);
 }
 
 struct dm_flags g_flag;

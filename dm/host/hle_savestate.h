@@ -127,6 +127,12 @@ int dm_svc_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans);
 int dm_svc_ss_save(dm_ss_svc_state_t *out);
 int dm_svc_ss_restore(const dm_ss_svc_state_t *st);
 void dm_svc_ss_free(dm_ss_svc_state_t *st);
+uintptr_t dm_svc_as_base(void);
+size_t dm_svc_as_size(void);
+
+// Host bigstack helpers (hle_bigstack.c)
+uintptr_t dm_bigstack_current_top(void);
+uintptr_t dm_bigstack_ensure(void);
 
 // Thread & Horizon kernel handle snapshot/restore (hle_thread.c)
 enum {
@@ -135,6 +141,7 @@ enum {
     DM_SS_THR_SVC_WAIT = 2,       // blocked inside Horizon SVC wait (wkind 1..4 or sleep)
     DM_SS_THR_CALLER = 3,         // the calling thread itself (restored via caller_ctx)
     DM_SS_THR_UNSTARTED = 4,      // created via CreateThread, StartThread not yet called
+    DM_SS_THR_EXITED = 5,         // already exited via ExitThread, handle still open for WaitThread/CloseHandle
 };
 
 typedef struct dm_ss_thr_snap {
@@ -178,21 +185,39 @@ typedef struct dm_ss_world {
 } dm_ss_world_t;
 
 int dm_thr_ss_stop_world(dm_ss_world_t *out);
-int dm_thr_ss_restore_world(const dm_ss_world_t *snap);
+int dm_thr_ss_restore_world(const dm_ss_world_t *snap, uint64_t saved_img_lo, uint64_t saved_img_hi, int64_t img_delta);
 void dm_thr_ss_resume_world(void);
 void dm_thr_ss_free_world(dm_ss_world_t *w);
 
-// Filesystem save-dir APFS snapshot/restore (hle_fs.c)
+// Filesystem save-dir APFS snapshot/restore & mount/fd state (hle_fs.c)
 int dm_fs_ss_save(const char *slot_dir);
 int dm_fs_ss_restore(const char *slot_dir);
+int dm_fs_ss_save_state(uint8_t **buf_out, size_t *len_out);
+int dm_fs_ss_restore_mounts(const uint8_t *buf, size_t len);
+int dm_fs_ss_restore_fds(const uint8_t *buf, size_t len);
+
+// Audio / AudioRenderer / VI vsync hooks (weak defaults in hle_savestate.c for minimal tests)
+void dm_audio_ss_pause(int on);
+int dm_audio_ss_save(uint8_t **buf_out, size_t *len_out);
+int dm_audio_ss_restore(const uint8_t *buf, size_t len);
+void dm_audren_ss_pause(int on);
+void dm_audren_ss_save(uint64_t *h0, uint64_t *h1, int *open_out);
+void dm_audren_ss_restore(uint64_t h0, uint64_t h1, int was_open);
+uint64_t dm_vi_ss_get_vsync(void);
+void dm_vi_ss_set_vsync(uint64_t ev);
 
 // NVN / Metal GPU state snapshot/restore (nvn_savestate.m; weak no-ops in host-only unit tests)
 typedef struct dm_ss_gpu dm_ss_gpu_t;
 void dm_nvn_ss_drain(void);
 dm_ss_gpu_t *dm_nvn_ss_capture(uint32_t *tex_count_out, uint64_t *raw_bytes_out, uint64_t *comp_bytes_out);
-int dm_nvn_ss_restore(const dm_ss_gpu_t *gpu);
+int dm_nvn_ss_restore(const dm_ss_gpu_t *gpu, int is_cold_boot, uint64_t saved_img_lo, uint64_t saved_img_hi, int64_t img_delta);
+int dm_nvn_ss_serialize(const dm_ss_gpu_t *gpu, uint8_t **out_buf, size_t *out_len);
+dm_ss_gpu_t *dm_nvn_ss_deserialize(const uint8_t *buf, size_t len);
 void dm_nvn_ss_free(dm_ss_gpu_t *gpu);
 int dm_nvn_ss_capture_thumb(const char *path_jpg);
+
+// Test helper: drop in-RAM cache for a slot so the next load exercises cold-boot disk reload from state.bin
+void dm_ss_evict_ram_for_test(int slot);
 
 #ifdef __cplusplus
 }

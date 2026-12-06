@@ -189,15 +189,30 @@ HLE_FORCE("_ZN2nn3nfp29StartNicknameAndOwnerSettingsEPNS0_12DeviceHandleEPbPNS0_
 // ---------- vi: vsync event ----------
 // The game passes a SystemEventType; after binding, a host thread fires it at 60 Hz (DM_VSYNC_HZ can change it)
 void dm_host_helper_qos(qos_class_t q);   // hle_thread.c
-static void *vsync_thread(void *ev) {
+static _Atomic uintptr_t g_vi_vsync_ev;
+static _Atomic int g_vi_vsync_started;
+static void *vsync_thread(void *unused) {
+    (void)unused;
     dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);   // the game paces frames on this event
     const char *e = getenv("DM_VSYNC_HZ"); double hz = e ? atof(e) : 60.0; if (hz <= 0) hz = 60.0;
     uint64_t period = (uint64_t)(1e9 / hz), next = now_ns() + period;
     for (;;) {
         uint64_t t = now_ns(); if (next > t) { struct timespec ts = {(time_t)((next - t) / 1000000000ull), (long)((next - t) % 1000000000ull)}; nanosleep(&ts, NULL); }
-        hle_signal_system_event(ev); next += period; if (now_ns() > next + 4 * period) next = now_ns() + period;   // do not try to catch up when far behind
+        void *ev = (void *)atomic_load_explicit(&g_vi_vsync_ev, memory_order_acquire);
+        if (ev) hle_signal_system_event(ev);
+        next += period; if (now_ns() > next + 4 * period) next = now_ns() + period;   // do not try to catch up when far behind
     }
     return NULL;
+}
+static void vi_vsync_ensure_thread(void) {
+    if (atomic_exchange(&g_vi_vsync_started, 1) == 0) {
+        pthread_t th; if (pthread_create(&th, NULL, vsync_thread, NULL)) die("cannot start the vsync thread"); pthread_detach(th);
+    }
+}
+uint64_t dm_vi_ss_get_vsync(void) { return (uint64_t)atomic_load_explicit(&g_vi_vsync_ev, memory_order_acquire); }
+void dm_vi_ss_set_vsync(uint64_t ev) {
+    atomic_store_explicit(&g_vi_vsync_ev, (uintptr_t)ev, memory_order_release);
+    if (ev) vi_vsync_ensure_thread();
 }
 // Image memory needed for an indirect layer (an applet's picture handed to the game to draw, such as the inline keyboard): on hardware it asks the vi service. Computed as linear RGBA8, 4 KB aligned (Super Mario 3D World + Bowser's Fury's inline keyboard asks for 1280x720)
 HLE_FORCE("_ZN2nn2vi33GetIndirectImageMemoryRequirementEPmS1_ii", "indirect layer image memory: RGBA8 linear, 4 KB aligned", Result, h_vi_IndirectReq, size_t *size, size_t *align, int w, int h) {
@@ -205,7 +220,8 @@ HLE_FORCE("_ZN2nn2vi33GetIndirectImageMemoryRequirementEPmS1_ii", "indirect laye
 }
 HLE_FORCE("_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7DisplayE", "vsync event: a host thread signals it at 60 Hz", Result, h_vi_VsyncEvent, void *ev, void *disp) {
     (void)disp; hle_bind_system_event(ev, 1);
-    pthread_t th; if (pthread_create(&th, NULL, vsync_thread, ev)) die("cannot start the vsync thread"); pthread_detach(th);
+    atomic_store_explicit(&g_vi_vsync_ev, (uintptr_t)ev, memory_order_release);
+    vi_vsync_ensure_thread();
     LOG("vi::GetDisplayVsyncEvent: %p signalled by the host at 60 Hz", ev); return RES_OK;
 }
 

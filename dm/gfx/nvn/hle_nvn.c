@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <compression.h>
 #if TARGET_OS_OSX
 #define DM_MEM_CAP_DEFAULT_GB 24
 #else
@@ -71,7 +72,9 @@ typedef struct { const char *name; void *fn; } nvn_impl;
     static ret h_##name(__VA_ARGS__)
 
 static int g_log;
-uint64_t nvn_new_serial(void) { static _Atomic uint64_t n; return ++n; }
+static _Atomic uint64_t g_nvn_serial;
+uint64_t nvn_new_serial(void) { return atomic_fetch_add(&g_nvn_serial, 1) + 1; }
+static void *g_last_present_win;
 static unsigned g_nsem;                          // Number of semantic implementations (filled by nvn_init_slots)
 #define OLOG(...) do { if (g_log) LOG("[nvn] " __VA_ARGS__); } while (0)
 
@@ -635,11 +638,42 @@ static void cmd_new_segment(cmd_t *o, uint8_t *mem, size_t n) {
 // overlapping it; segments overflowing from a host segment keep the same range.
 // The segment pool grows on demand (SMBW opening course: many small command buffers each overflow once per frame, and the old fixed 64 segments × 1 MB ran out within 8 frames); abort only beyond HOSTSEG_CAP in total.
 #define HOSTSEG_SZ (256u << 10)
+#define HOSTSEG_ARENA_SZ (64u << 20)   // 256 fixed-address segments (64 MiB) for save-state persistence
 #define HOSTSEG_CAP (1u << 30)
 uint64_t dm_nvn_frame_count(void);
 typedef struct { uint8_t *mem; uint64_t frame; int busy; uintptr_t org_lo, org_hi; } hostseg_t;   // org: the guest range of the recording it hangs off (0 = unknown, never reclaimed)
 static hostseg_t *g_hostseg; static int g_nhostseg, g_caphostseg;
+static uint8_t *g_hostseg_arena;
 static pthread_mutex_t g_hostseg_mu = PTHREAD_MUTEX_INITIALIZER;
+
+#include <mach/mach.h>
+static uint8_t *hostseg_ensure_arena(void) {
+    if (g_hostseg_arena) return g_hostseg_arena;
+    static const uintptr_t hints[] = { 0x7280000000ULL, 0x7380000000ULL, 0x168000000ULL };
+    for (size_t i = 0; i < sizeof(hints) / sizeof(hints[0]); i++) {
+        vm_address_t req = (vm_address_t)hints[i];
+        if (vm_allocate(mach_task_self(), &req, HOSTSEG_ARENA_SZ, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+            mprotect((void *)req, HOSTSEG_ARENA_SZ, PROT_NONE);
+            g_hostseg_arena = (uint8_t *)req;
+            return g_hostseg_arena;
+        }
+    }
+    void *p = mmap(NULL, HOSTSEG_ARENA_SZ, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p != MAP_FAILED) g_hostseg_arena = (uint8_t *)p;
+    return g_hostseg_arena;
+}
+
+static uint8_t *hostseg_alloc_slot(int idx) {
+    if ((size_t)(idx + 1) * HOSTSEG_SZ <= HOSTSEG_ARENA_SZ) {
+        uint8_t *ar = hostseg_ensure_arena();
+        if (ar) {
+            uint8_t *m = ar + (size_t)idx * HOSTSEG_SZ;
+            if (mprotect(m, HOSTSEG_SZ, PROT_READ | PROT_WRITE) == 0) return m;
+        }
+    }
+    return malloc(HOSTSEG_SZ);
+}
+
 // Take a segment: origin = the current recording's guest bytes [BEGIN, end of JUMP); if the write pointer is already in a host segment (overflowing again), keep that segment's origin
 static uint8_t *hostseg_take(const cmd_t *o) {
     static unsigned total; uint64_t f = dm_nvn_frame_count(); uint8_t *m = NULL;
@@ -652,7 +686,7 @@ static uint8_t *hostseg_take(const cmd_t *o) {
         if (!g_hostseg[i].busy) { g_hostseg[i] = (hostseg_t){ g_hostseg[i].mem, f, 1, lo, hi }; m = g_hostseg[i].mem; }
     if (!m && (uint64_t)(g_nhostseg + 1) * HOSTSEG_SZ <= HOSTSEG_CAP) {
         if (g_nhostseg == g_caphostseg) { g_caphostseg = g_caphostseg ? g_caphostseg * 2 : 64; g_hostseg = realloc(g_hostseg, sizeof *g_hostseg * (size_t)g_caphostseg); }
-        m = malloc(HOSTSEG_SZ);
+        m = hostseg_alloc_slot(g_nhostseg);
         g_hostseg[g_nhostseg++] = (hostseg_t){ m, f, 1, lo, hi };
     }
     unsigned t = ++total; int n = g_nhostseg;
@@ -1462,9 +1496,11 @@ static void fstep_tick(const win_t *o) {
 }
 __attribute__((weak)) void dm_odyssey_display_frame_boundary(void) {} // Graphics-only fixtures; host supplies the paired adapter.
 __attribute__((weak)) void dm_ss_present_safepoint(void) {} // Graphics-only fixtures; host supplies hle_savestate.c.
+__attribute__((no_stack_protector)) static void h_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx);
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     dm_odyssey_display_frame_boundary();
     (void)q; win_t *o = (win_t *)w; o->presents++;
+    g_last_present_win = o;
     dm_fps_lock_tick();
     if (dm_fps_state) { static int was; int c = fps_step_cap(); if (c != was) { LOG("[nvn] frame step cap %d → %d fps at present %llu%s", was, c, (unsigned long long)o->presents, c == 30 && was == 60 ? " (prerendered movie)" : ""); was = c; } }
     if (fstep_on()) fstep_tick(o);
@@ -2134,3 +2170,220 @@ int nvn_host_signal_sync(void *nvnsync) {
     o->fence = 0; o->fenced = 1; return 0;
 }
 NVN(nvnTextureFlushTexels, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r) { (void)t; (void)v; (void)r; }   // unified memory + dirty page tracking: nothing to flush
+
+// ---------- Save state NVN host-side HLE registry serialization (dpool bases, cbpool, prog keys, hostseg, serial counter) ----------
+typedef struct {
+    uint64_t serial_next;
+    uint64_t last_win_ptr;
+    int32_t ntpb, nspb, tnext, snext, ncbpool;
+    uint32_t npk;
+    uint32_t nhostseg;
+    uint32_t _pad_hs;
+    uint64_t hostseg_arena_base;
+    uint64_t hostseg_raw_len;
+    uint64_t hostseg_lz4_len;
+    struct { uint64_t pool; int32_t base; int32_t _pad; } tpb[NDPOOL], spb[NDPOOL];
+    struct { uint64_t cmd; int32_t tb; int32_t sb; } cbpool[64];
+} ss_nvn_hle_hdr_t;
+
+typedef struct {
+    uint64_t mem;
+    uint64_t frame;
+    int32_t busy;
+    int32_t _pad;
+    uint64_t org_lo, org_hi;
+} ss_nvn_hostseg_rec_t;
+
+typedef struct {
+    uint64_t prog_ptr;
+    prog_keys_t keys;
+} ss_nvn_pk_rec_t;
+
+typedef struct {
+    ss_nvn_pk_rec_t *recs;
+    uint32_t count;
+    uint32_t cap;
+} ss_pk_collect_t;
+
+static void ss_pk_collect_cb(const void *key, const void *val, void *ctx_) {
+    ss_pk_collect_t *c = (ss_pk_collect_t *)ctx_;
+    if (!key || !val || c->count >= c->cap) return;
+    c->recs[c->count].prog_ptr = (uint64_t)(uintptr_t)key;
+    c->recs[c->count].keys = *(const prog_keys_t *)val;
+    c->count++;
+}
+
+int dm_nvn_hle_ss_save(uint8_t **buf_out, size_t *len_out) {
+    if (buf_out) *buf_out = NULL;
+    if (len_out) *len_out = 0;
+    ss_nvn_hle_hdr_t hdr;
+    memset(&hdr, 0, sizeof hdr);
+    hdr.serial_next = atomic_load(&g_nvn_serial);
+    hdr.last_win_ptr = (uint64_t)(uintptr_t)g_last_present_win;
+
+    pthread_mutex_lock(&g_dpool_mu);
+    hdr.ntpb = g_ntpb; hdr.nspb = g_nspb;
+    hdr.tnext = g_tnext; hdr.snext = g_snext;
+    hdr.ncbpool = g_ncbpool;
+    for (int i = 0; i < g_ntpb && i < NDPOOL; i++) { hdr.tpb[i].pool = (uint64_t)(uintptr_t)g_tpb[i].pool; hdr.tpb[i].base = g_tpb[i].base; }
+    for (int i = 0; i < g_nspb && i < NDPOOL; i++) { hdr.spb[i].pool = (uint64_t)(uintptr_t)g_spb[i].pool; hdr.spb[i].base = g_spb[i].base; }
+    for (int i = 0; i < g_ncbpool && i < 64; i++) { hdr.cbpool[i].cmd = (uint64_t)(uintptr_t)g_cbpool[i].cmd; hdr.cbpool[i].tb = g_cbpool[i].tb; hdr.cbpool[i].sb = g_cbpool[i].sb; }
+    pthread_mutex_unlock(&g_dpool_mu);
+
+    ss_pk_collect_t pk = {0};
+    pthread_mutex_lock(&g_pk_mu);
+    if (g_pk) {
+        CFIndex cnt = CFDictionaryGetCount(g_pk);
+        if (cnt > 0) {
+            pk.cap = (uint32_t)cnt;
+            pk.recs = calloc(pk.cap, sizeof *pk.recs);
+            if (pk.recs) CFDictionaryApplyFunction(g_pk, ss_pk_collect_cb, &pk);
+        }
+    }
+    pthread_mutex_unlock(&g_pk_mu);
+    hdr.npk = pk.count;
+
+    // Capture host-lent command segments (metadata + LZ4-compressed slab bytes)
+    ss_nvn_hostseg_rec_t *hrecs = NULL;
+    uint8_t *hs_lz4 = NULL;
+    size_t hs_raw_len = 0, hs_lz4_len = 0;
+    pthread_mutex_lock(&g_hostseg_mu);
+    uint32_t nhs = (uint32_t)g_nhostseg;
+    hdr.nhostseg = nhs;
+    hdr.hostseg_arena_base = (uint64_t)(uintptr_t)g_hostseg_arena;
+    if (nhs > 0) {
+        hrecs = calloc(nhs, sizeof *hrecs);
+        hs_raw_len = (size_t)nhs * HOSTSEG_SZ;
+        uint8_t *raw = malloc(hs_raw_len);
+        if (hrecs && raw) {
+            for (uint32_t i = 0; i < nhs; i++) {
+                hrecs[i].mem = (uint64_t)(uintptr_t)g_hostseg[i].mem;
+                hrecs[i].frame = g_hostseg[i].frame;
+                hrecs[i].busy = g_hostseg[i].busy;
+                hrecs[i].org_lo = g_hostseg[i].org_lo;
+                hrecs[i].org_hi = g_hostseg[i].org_hi;
+                if (g_hostseg[i].mem) memcpy(raw + (size_t)i * HOSTSEG_SZ, g_hostseg[i].mem, HOSTSEG_SZ);
+                else memset(raw + (size_t)i * HOSTSEG_SZ, 0, HOSTSEG_SZ);
+            }
+            size_t cap = hs_raw_len + (hs_raw_len / 16) + 4096;
+            hs_lz4 = malloc(cap);
+            if (hs_lz4) {
+                hs_lz4_len = compression_encode_buffer(hs_lz4, cap, raw, hs_raw_len, NULL, COMPRESSION_LZ4);
+                if (hs_lz4_len == 0 || hs_lz4_len >= hs_raw_len) {
+                    memcpy(hs_lz4, raw, hs_raw_len);
+                    hs_lz4_len = hs_raw_len;
+                }
+            }
+        }
+        free(raw);
+    }
+    pthread_mutex_unlock(&g_hostseg_mu);
+    if (!hrecs || !hs_lz4) { nhs = 0; hdr.nhostseg = 0; hs_raw_len = 0; hs_lz4_len = 0; }
+    hdr.hostseg_raw_len = hs_raw_len;
+    hdr.hostseg_lz4_len = hs_lz4_len;
+
+    size_t tot = sizeof(hdr) + (size_t)pk.count * sizeof(ss_nvn_pk_rec_t) +
+                 (size_t)nhs * sizeof(ss_nvn_hostseg_rec_t) + hs_lz4_len;
+    uint8_t *buf = malloc(tot);
+    if (!buf) { free(pk.recs); free(hrecs); free(hs_lz4); return 0; }
+    size_t off = 0;
+    memcpy(buf + off, &hdr, sizeof hdr); off += sizeof hdr;
+    if (pk.count) { memcpy(buf + off, pk.recs, (size_t)pk.count * sizeof(ss_nvn_pk_rec_t)); off += (size_t)pk.count * sizeof(ss_nvn_pk_rec_t); }
+    if (nhs) { memcpy(buf + off, hrecs, (size_t)nhs * sizeof(ss_nvn_hostseg_rec_t)); off += (size_t)nhs * sizeof(ss_nvn_hostseg_rec_t); }
+    if (hs_lz4_len) { memcpy(buf + off, hs_lz4, hs_lz4_len); off += hs_lz4_len; }
+    free(pk.recs); free(hrecs); free(hs_lz4);
+    *buf_out = buf; *len_out = off;
+    return 1;
+}
+
+static void ss_pk_free_val_cb(const void *key, const void *val, void *ctx_) {
+    (void)key; (void)ctx_;
+    free((void *)val);
+}
+
+int dm_nvn_hle_ss_restore(const uint8_t *buf, size_t len, uint64_t saved_img_lo, uint64_t saved_img_hi, int64_t img_delta) {
+    if (!buf || len < sizeof(ss_nvn_hle_hdr_t)) return 1;
+    ss_nvn_hle_hdr_t hdr;
+    memcpy(&hdr, buf, sizeof hdr);
+    size_t off = sizeof hdr;
+    size_t pk_bytes = (size_t)hdr.npk * sizeof(ss_nvn_pk_rec_t);
+    size_t hs_rec_bytes = (size_t)hdr.nhostseg * sizeof(ss_nvn_hostseg_rec_t);
+    if (pk_bytes > len - off || hs_rec_bytes > len - off - pk_bytes || hdr.hostseg_lz4_len > len - off - pk_bytes - hs_rec_bytes) return 0;
+
+    uint64_t cur_ser = atomic_load(&g_nvn_serial);
+    if (hdr.serial_next > cur_ser) atomic_store(&g_nvn_serial, hdr.serial_next);
+
+    pthread_mutex_lock(&g_dpool_mu);
+    g_ntpb = hdr.ntpb <= NDPOOL ? hdr.ntpb : NDPOOL;
+    g_nspb = hdr.nspb <= NDPOOL ? hdr.nspb : NDPOOL;
+    g_tnext = hdr.tnext;
+    g_snext = hdr.snext;
+    g_ncbpool = hdr.ncbpool <= 64 ? hdr.ncbpool : 64;
+    for (int i = 0; i < g_ntpb; i++) { g_tpb[i].pool = (const void *)(uintptr_t)hdr.tpb[i].pool; g_tpb[i].base = hdr.tpb[i].base; }
+    for (int i = 0; i < g_nspb; i++) { g_spb[i].pool = (const void *)(uintptr_t)hdr.spb[i].pool; g_spb[i].base = hdr.spb[i].base; }
+    for (int i = 0; i < g_ncbpool; i++) { g_cbpool[i].cmd = (const void *)(uintptr_t)hdr.cbpool[i].cmd; g_cbpool[i].tb = hdr.cbpool[i].tb; g_cbpool[i].sb = hdr.cbpool[i].sb; }
+    pthread_mutex_unlock(&g_dpool_mu);
+    if (g_tnext > 0) mtl_set_tex_pool_n(g_tnext);
+
+    pthread_mutex_lock(&g_pk_mu);
+    if (g_pk) {
+        CFDictionaryApplyFunction(g_pk, ss_pk_free_val_cb, NULL);
+        CFDictionaryRemoveAllValues(g_pk);
+    } else {
+        g_pk = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+    }
+    const ss_nvn_pk_rec_t *recs = (const ss_nvn_pk_rec_t *)(buf + off); off += pk_bytes;
+    for (uint32_t i = 0; i < hdr.npk; i++) {
+        uint64_t ptr = recs[i].prog_ptr;
+        if (img_delta && ptr >= saved_img_lo && ptr < saved_img_hi) ptr += (uint64_t)img_delta;
+        prog_keys_t *k = malloc(sizeof *k);
+        if (k) { *k = recs[i].keys; CFDictionarySetValue(g_pk, (const void *)(uintptr_t)ptr, k); }
+    }
+    pthread_mutex_unlock(&g_pk_mu);
+
+    // Restore host-lent command memory segments (metadata + slab contents at exact fixed arena addresses)
+    if (hdr.nhostseg > 0 && hdr.hostseg_raw_len == (uint64_t)hdr.nhostseg * HOSTSEG_SZ) {
+        const ss_nvn_hostseg_rec_t *hrecs = (const ss_nvn_hostseg_rec_t *)(buf + off); off += hs_rec_bytes;
+        const uint8_t *hs_lz4 = buf + off;
+        uint8_t *raw = malloc((size_t)hdr.hostseg_raw_len);
+        int dec_ok = 0;
+        if (raw) {
+            if (hdr.hostseg_lz4_len == hdr.hostseg_raw_len) {
+                memcpy(raw, hs_lz4, (size_t)hdr.hostseg_raw_len);
+                dec_ok = 1;
+            } else {
+                size_t dec = compression_decode_buffer(raw, (size_t)hdr.hostseg_raw_len, hs_lz4, (size_t)hdr.hostseg_lz4_len, NULL, COMPRESSION_LZ4);
+                dec_ok = (dec == (size_t)hdr.hostseg_raw_len);
+            }
+        }
+        if (dec_ok) {
+            pthread_mutex_lock(&g_hostseg_mu);
+            hostseg_ensure_arena();
+            while (g_nhostseg < (int)hdr.nhostseg) {
+                if (g_nhostseg == g_caphostseg) { g_caphostseg = g_caphostseg ? g_caphostseg * 2 : 64; g_hostseg = realloc(g_hostseg, sizeof *g_hostseg * (size_t)g_caphostseg); }
+                uint8_t *m = hostseg_alloc_slot(g_nhostseg);
+                g_hostseg[g_nhostseg++] = (hostseg_t){ m, 0, 0, 0, 0 };
+            }
+            for (int i = (int)hdr.nhostseg; i < g_nhostseg; i++) g_hostseg[i].busy = 0;
+            for (uint32_t i = 0; i < hdr.nhostseg; i++) {
+                g_hostseg[i].frame = hrecs[i].frame;
+                g_hostseg[i].busy = hrecs[i].busy;
+                g_hostseg[i].org_lo = hrecs[i].org_lo;
+                g_hostseg[i].org_hi = hrecs[i].org_hi;
+                if (g_hostseg[i].mem) memcpy(g_hostseg[i].mem, raw + (size_t)i * HOSTSEG_SZ, HOSTSEG_SZ);
+            }
+            pthread_mutex_unlock(&g_hostseg_mu);
+            LOG("savestate nvn: restored %u host-lent command segment(s) (arena=%p)", hdr.nhostseg, (void *)g_hostseg_arena);
+        }
+        free(raw);
+    }
+
+    // Clear stale host present tickets / wall-clock pacer timestamps on the restored NVNwindow
+    if (hdr.last_win_ptr) {
+        win_t *w = (win_t *)(uintptr_t)hdr.last_win_ptr;
+        g_last_present_win = w;
+        w->pace = 0;
+        for (int i = 0; i < 4; i++) { w->avail[i] = 0; w->ticket[i] = 0; }
+    }
+    return 1;
+}

@@ -84,7 +84,8 @@ typedef struct thr {
     // Save-state stop-the-world / restore state (protected by G)
     uint64_t ss_sp, ss_x18, ss_tls, ss_tlr, ss_sleep_dl;
     uint32_t ss_w_handles[64];
-    int ss_in_sig, ss_parked, ss_action;   // ss_action: 0=resume, 1=kill, 2=restore_ctx, 3=restore_wait, 4=unstarted
+    int ss_in_sig, ss_parked, ss_action, ss_wait_armed, ss_woken_p1;   // ss_action: 0=resume, 1=kill, 2=restore_ctx, 3=restore_wait, 4=unstarted
+    uint8_t *ss_tramp_stack;
     dm_ss_thr_snap_t *ss_restore;
 } thr_t;
 static thr_t *g_all;
@@ -176,6 +177,7 @@ static void wake(thr_t *t, int64_t res) {
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT
 static int64_t block(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
+    if (!t->ss_wait_armed) { t->ss_wait_armed = 1; pthread_cond_broadcast(&g_ss_cv); }
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     struct timespec dl;
     int det_wait = ns > 0 && dm_detclock_enabled();
@@ -235,6 +237,10 @@ extern void dm_thread_enter(uint64_t entry, uint64_t arg, uint64_t sp);   // ent
 uint32_t (*dm_thread_tick_fn)(void);   // Gets the current game tick; registered when diag.c initializes (unit tests do not register it, the tick number is recorded as 0)
 void crash_thread_init(void);
 void guest_thread_init(void);   // thread.c: the single place that sets the per-thread TSD slots (gate, x18, TLS, TLR)
+__attribute__((weak)) void guest_thread_init_bare(void) { guest_thread_init(); }
+__attribute__((weak)) void dm_tls_ss_reconcile(const uintptr_t *tls_addrs, const uintptr_t *tlr_addrs, int count) { (void)tls_addrs; (void)tlr_addrs; (void)count; }
+__attribute__((weak)) void dm_tls_ss_adopt_current(uintptr_t tls_addr, uintptr_t tlr_addr) { (void)tls_addr; (void)tlr_addr; }
+__attribute__((weak)) void dm_tls_ss_disown_current(void) {}
 // Switch priority → QoS class (DM_QOS_MAP=1; off by default until a phone A/B shows it saves power without dropping frames). Otherwise every guest thread runs at user-interactive
 // whatever its priority, and the performance controller keeps all of them on fast cores at high clocks. Bands: priority <= e1 (the main thread is 44) user-interactive, <= e2 user-initiated,
 // above that utility; DM_QOS_EDGES=e1,e2 moves them (default 44,59). Read once in svc_thread_main_init, before any other guest thread exists
@@ -265,6 +271,8 @@ static void *thread_main(void *p) {
     t->mport = pthread_mach_thread_np(pthread_self()); t->host_work = &dm_host_work;
     crash_thread_init();
     guest_thread_init();
+    t->ss_tls = (uint64_t)(uintptr_t)pthread_getspecific(g_keytls);
+    t->ss_tlr = (uint64_t)(uintptr_t)pthread_getspecific(g_keytlr);
     guest_gate_stack(1);
     pthread_mutex_lock(&G);
     while (!t->started && !t->closed) { if (t->ss_action) ss_apply_action_locked(t); pthread_cond_wait(&t->cv, &G); }
@@ -277,6 +285,7 @@ static void *thread_main(void *p) {
 }
 static void thr_free(thr_t *t) {   // Holding G; unlink from the all-threads chain and free
     for (thr_t **p = &g_all; *p; p = &(*p)->all) if (*p == t) { *p = t->all; break; }
+    free(t->ss_tramp_stack);
     pthread_cond_destroy(&t->cv); pthread_cond_destroy(&t->pcv); free(t);
 }
 static void thr_put(thr_t *t) { if (--t->refs == 0 && t->exited && t->closed) thr_free(t); }   // Holding G
@@ -303,6 +312,11 @@ void dm_thread_returned(void) { die("guest thread entry function returned (Horiz
 //   · running guest code: send SIGUSR2; the handler saves the ucontext and waits there for the resume (guest code holds no host locks, so the handler may take G);
 //   · inside host code (HLE functions etc.): the handler does not stop it; the requester resends every 100 µs until the thread is back in guest code or enters an SVC.
 module_t *module_of(const void *p);
+static void ss_sig_trampoline(thr_t *t) {
+    pthread_mutex_lock(&G);
+    ss_apply_action_locked(t);
+}
+
 static void on_pause_sig(int sig, siginfo_t *si, void *uc_) {
     (void)sig; (void)si;
     thr_t *t = pthread_getspecific(g_keythr);
@@ -339,11 +353,26 @@ static void on_pause_sig(int sig, siginfo_t *si, void *uc_) {
             pthread_setspecific(g_key18, (void *)(uintptr_t)rs->ctx.x18_slot);
             pthread_setspecific(g_keytls, (void *)(uintptr_t)rs->ctx.tls_slot);
             pthread_setspecific(g_keytlr, (void *)(uintptr_t)rs->ctx.tlr_slot);
+            dm_tls_ss_adopt_current((uintptr_t)rs->ctx.tls_slot, (uintptr_t)rs->ctx.tlr_slot);
             free(rs);
             pthread_mutex_unlock(&G);
             return;
         }
-        if (t->ss_action) ss_apply_action_locked(t);
+        if (t->ss_action) {
+            // Return cleanly via kernel sigreturn (unmasking SIGUSR2 and leaving sigaltstack)
+            // onto a dedicated 64 KiB host stack before executing ss_apply_action_locked(t).
+            if (t->ss_tramp_stack) {
+                struct __darwin_arm_thread_state64 *wss = &uc->uc_mcontext->__ss;
+                wss->__x[0] = (uint64_t)(uintptr_t)t;
+                __darwin_arm_thread_state64_set_fp(*wss, 0);
+                __darwin_arm_thread_state64_set_lr_fptr(*wss, (void *)0);
+                __darwin_arm_thread_state64_set_sp(*wss, ((uintptr_t)t->ss_tramp_stack + 65536 - 64) & ~(uintptr_t)15);
+                __darwin_arm_thread_state64_set_pc_fptr(*wss, (void *)ss_sig_trampoline);
+                pthread_mutex_unlock(&G);
+                return;
+            }
+            ss_apply_action_locked(t);
+        }
     }
     pthread_mutex_unlock(&G);
 }
@@ -1030,6 +1059,7 @@ static void ss_reenter_wait_and_resume(thr_t *t, dm_ss_thr_snap_t *rs) {
     pthread_setspecific(g_key18, (void *)(uintptr_t)rs->ctx.x18_slot);
     pthread_setspecific(g_keytls, (void *)(uintptr_t)rs->ctx.tls_slot);
     pthread_setspecific(g_keytlr, (void *)(uintptr_t)rs->ctx.tlr_slot);
+    dm_tls_ss_adopt_current((uintptr_t)rs->ctx.tls_slot, (uintptr_t)rs->ctx.tlr_slot);
 
     // Prepare the post-SVC guest return context from the saved gate frame
     dm_cpu_ctx_t ret_ctx = rs->ctx;
@@ -1081,9 +1111,17 @@ static void ss_reenter_wait_and_resume(thr_t *t, dm_ss_thr_snap_t *rs) {
             t->whs = NULL; t->whn = 0;
             if (br == R_TIMEOUT) { res = R_TIMEOUT; break; }
         }
+        if (!t->ss_wait_armed) { t->ss_wait_armed = 1; pthread_cond_broadcast(&g_ss_cv); }
         pthread_mutex_unlock(&G);
     } else if (rs->last_svc == 0x0B && rs->rem_timeout_ns > 0) {
+        pthread_mutex_lock(&G);
+        t->ss_wait_armed = 1; pthread_cond_broadcast(&g_ss_cv);
+        pthread_mutex_unlock(&G);
         dm_guest_sleep_ns(rs->rem_timeout_ns);
+    } else {
+        pthread_mutex_lock(&G);
+        t->ss_wait_armed = 1; pthread_cond_broadcast(&g_ss_cv);
+        pthread_mutex_unlock(&G);
     }
 
     // Wait for any concurrent pause before leaving SVC
@@ -1115,10 +1153,11 @@ static void ss_apply_action_locked(thr_t *t) {
     atomic_fetch_and(&t->svc_state, ~3);
     atomic_store(&t->svc_regs, NULL);
 
-    if (act == 1) {   // Kill post-snapshot thread cleanly without touching guest memory
+    if (act == 1) {   // Kill post-snapshot thread cleanly without touching guest memory or restored TLS slots
         free(rs);
         t->exited = 1;
         t->closed = 1;
+        dm_tls_ss_disown_current();
         pthread_setspecific(g_keythr, NULL);
         if (!t->refs) thr_free(t);
         pthread_mutex_unlock(&G);
@@ -1127,6 +1166,7 @@ static void ss_apply_action_locked(thr_t *t) {
 
     if (act == 4 && rs) {   // Unstarted thread: wait until StartThread
         free(rs);
+        if (!pthread_getspecific(g_keytls)) guest_thread_init();
         while (!t->started && !t->closed) {
             if (t->ss_action) ss_apply_action_locked(t);
             pthread_cond_wait(&t->cv, &G);
@@ -1151,10 +1191,12 @@ static void ss_apply_action_locked(thr_t *t) {
         pthread_setspecific(g_key18, (void *)(uintptr_t)ctx.x18_slot);
         pthread_setspecific(g_keytls, (void *)(uintptr_t)ctx.tls_slot);
         pthread_setspecific(g_keytlr, (void *)(uintptr_t)ctx.tlr_slot);
+        dm_tls_ss_adopt_current((uintptr_t)ctx.tls_slot, (uintptr_t)ctx.tlr_slot);
         dm_ctx_restore(&ctx);
     }
 
     free(rs);
+    dm_tls_ss_disown_current();
     pthread_mutex_unlock(&G);
     pthread_exit(NULL);
 }
@@ -1168,7 +1210,7 @@ static void *ss_respawn_main(void *p) {
     t->host_work = &dm_host_work;
     pthread_mutex_unlock(&G);
     crash_thread_init();
-    guest_thread_init();
+    guest_thread_init_bare();
     guest_gate_stack(1);
     pthread_mutex_lock(&G);
     while (atomic_load(&g_ss_world_stopped)) { t->ss_parked = 1; pthread_cond_broadcast(&t->pcv); pthread_cond_broadcast(&g_ss_cv); pthread_cond_wait(&t->pcv, &G); }
@@ -1229,13 +1271,13 @@ int dm_thr_ss_stop_world(dm_ss_world_t *out) {
         out->caller_handle = me ? me->handle : 0;
 
         int nt = 0;
-        for (thr_t *t = g_all; t; t = t->all) if (!t->exited && !t->host_owned) nt++;
+        for (thr_t *t = g_all; t; t = t->all) if (!t->host_owned && (!t->exited || !t->closed)) nt++;
         out->threads = calloc((size_t)(nt ? nt : 1), sizeof(dm_ss_thr_snap_t));
         out->n_threads = 0;
         uint64_t now = now_ns();
 
         for (thr_t *t = g_all; t; t = t->all) {
-            if (t->exited || t->host_owned) continue;
+            if (t->host_owned || (t->exited && t->closed)) continue;
             dm_ss_thr_snap_t *s = &out->threads[out->n_threads++];
             s->handle = t->handle;
             s->id = t->id;
@@ -1260,8 +1302,13 @@ int dm_thr_ss_stop_world(dm_ss_world_t *out) {
             if (s->wn > 0) memcpy(s->w_handles, t->ss_w_handles, (size_t)s->wn * sizeof(uint32_t));
             s->rem_timeout_ns = t->ss_sleep_dl ? (t->ss_sleep_dl > now ? (int64_t)(t->ss_sleep_dl - now) : 0) : -1;
 
-            if (t == me) {
+            if (t->exited) {
+                s->mode = DM_SS_THR_EXITED;
+            } else if (t == me) {
                 s->mode = DM_SS_THR_CALLER;
+                s->ctx.x18_slot = (uint64_t)(uintptr_t)pthread_getspecific(g_key18);
+                s->ctx.tls_slot = (uint64_t)(uintptr_t)pthread_getspecific(g_keytls);
+                s->ctx.tlr_slot = (uint64_t)(uintptr_t)pthread_getspecific(g_keytlr);
             } else if (!t->started) {
                 s->mode = DM_SS_THR_UNSTARTED;
             } else if (t->wkind != 0 || t->sleeping || t->ss_parked) {
@@ -1319,7 +1366,22 @@ int dm_thr_ss_stop_world(dm_ss_world_t *out) {
     return 1;
 }
 
-int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
+static void ss_reloc_thr_snap(dm_ss_thr_snap_t *s, uint64_t img_lo, uint64_t img_hi, int64_t img_delta) {
+    if (!img_delta || img_hi <= img_lo) return;
+    if (s->entry >= img_lo && s->entry < img_hi) s->entry += (uint64_t)img_delta;
+    if (s->svc_pc >= img_lo && s->svc_pc < img_hi) s->svc_pc += (uint64_t)img_delta;
+    if (s->ctx.pc >= img_lo && s->ctx.pc < img_hi) s->ctx.pc += (uint64_t)img_delta;
+    for (int k = 0; k < 31; k++) {
+        if (s->ctx.x[k] >= img_lo && s->ctx.x[k] < img_hi) s->ctx.x[k] += (uint64_t)img_delta;
+    }
+    if (s->has_svc_regs) {
+        for (int k = 0; k < 100; k++) {
+            if (s->svc_regs[k] >= img_lo && s->svc_regs[k] < img_hi) s->svc_regs[k] += (uint64_t)img_delta;
+        }
+    }
+}
+
+int dm_thr_ss_restore_world(const dm_ss_world_t *snap, uint64_t saved_img_lo, uint64_t saved_img_hi, int64_t img_delta) {
     if (!snap) return 0;
     thr_t *me = pthread_getspecific(g_keythr);
     pthread_mutex_lock(&G);
@@ -1365,19 +1427,74 @@ int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
         }
     }
 
-    // 2. Mark threads spawned after snapshot for clean exit; program surviving threads for restore
-    for (thr_t *t = g_all; t; t = t->all) {
-        if (t == me || t->exited || t->host_owned) continue;
-        const dm_ss_thr_snap_t *match = NULL;
-        for (int i = 0; i < snap->n_threads; i++) {
-            if (snap->threads[i].id == t->id) { match = &snap->threads[i]; break; }
+    // Reconcile fixed TLS/TLR arena slot usage with the snapshot's live threads (plus any host-owned threads)
+    {
+        int cap = snap->n_threads + 16;
+        uintptr_t *tls_a = calloc((size_t)cap, sizeof(uintptr_t));
+        uintptr_t *tlr_a = calloc((size_t)cap, sizeof(uintptr_t));
+        int cnt = 0;
+        if (tls_a && tlr_a) {
+            for (int i = 0; i < snap->n_threads && cnt < cap; i++) {
+                tls_a[cnt] = (uintptr_t)snap->threads[i].ctx.tls_slot;
+                tlr_a[cnt] = (uintptr_t)snap->threads[i].ctx.tlr_slot;
+                cnt++;
+            }
+            for (thr_t *t = g_all; t && cnt < cap; t = t->all) {
+                if (!t->exited && t->host_owned) {
+                    tls_a[cnt] = (uintptr_t)t->ss_tls;
+                    tlr_a[cnt] = (uintptr_t)t->ss_tlr;
+                    cnt++;
+                }
+            }
+            dm_tls_ss_reconcile(tls_a, tlr_a, cnt);
         }
-        if (!match) {
-            t->ss_action = 1;   // kill post-snapshot thread
-            t->ss_restore = NULL;
+        free(tls_a);
+        free(tlr_a);
+    }
+
+    // Identify the snapshot's caller thread entry so `me` adopts its exact identity (even on cold boot!)
+    const dm_ss_thr_snap_t *caller_snap = NULL;
+    for (int i = 0; i < snap->n_threads; i++) {
+        if (snap->threads[i].mode == DM_SS_THR_CALLER) { caller_snap = &snap->threads[i]; break; }
+    }
+    if (!caller_snap && me) {
+        for (int i = 0; i < snap->n_threads; i++) {
+            if (snap->threads[i].id == me->id) { caller_snap = &snap->threads[i]; break; }
+        }
+    }
+
+    // Track which snapshot indices have been matched to an existing live thread
+    uint8_t *matched_snap = calloc((size_t)(snap->n_threads ? snap->n_threads : 1), 1);
+
+    // 2. Match existing non-caller threads to non-caller snapshot entries; mark extras for clean exit
+    for (thr_t *t = g_all; t; ) {
+        thr_t *next_t = t->all;
+        if (t == me || t->host_owned) { t = next_t; continue; }
+        if (t->exited) {
+            // Reclaim stale exited-unclosed thread handles; snapshot's DM_SS_THR_EXITED entries are recreated below
+            t->closed = 1;
+            if (!t->refs) thr_free(t);
+            t = next_t;
             continue;
         }
+        int match_i = -1;
+        for (int i = 0; i < snap->n_threads; i++) {
+            if (matched_snap[i] || &snap->threads[i] == caller_snap) continue;
+            if (snap->threads[i].mode == DM_SS_THR_EXITED) continue;
+            if (snap->threads[i].id == t->id) { match_i = i; break; }
+        }
+        if (match_i < 0) {
+            t->ss_action = 1;   // kill post-snapshot / unrelated cold-boot thread
+            t->ss_restore = NULL;
+            t->ss_wait_armed = 1;
+            if (t->ss_in_sig && !t->ss_tramp_stack) t->ss_tramp_stack = malloc(65536);
+            t = next_t;
+            continue;
+        }
+        matched_snap[match_i] = 1;
+        const dm_ss_thr_snap_t *match = &snap->threads[match_i];
         t->handle = match->handle;
+        t->entry = match->entry; t->arg = match->arg; t->stack_top = match->stack_top;
         t->prio = match->prio; t->core = match->core; t->mask = match->mask;
         t->started = match->started; t->entered = match->entered;
         t->closed = match->closed; t->cancel = match->cancel;
@@ -1387,40 +1504,59 @@ int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
         }
         dm_ss_thr_snap_t *copy = malloc(sizeof *copy);
         *copy = *match;
+        ss_reloc_thr_snap(copy, saved_img_lo, saved_img_hi, img_delta);
         t->ss_restore = copy;
         if (match->mode == DM_SS_THR_UNSTARTED) t->ss_action = 4;
         else if (match->mode == DM_SS_THR_SVC_WAIT) t->ss_action = 3;
         else t->ss_action = 2;
+        t->ss_wait_armed = (t->ss_action == 3) ? 0 : 1;
+        if (t->ss_in_sig && t->ss_action != 2 && !t->ss_tramp_stack) t->ss_tramp_stack = malloc(65536);
+        t = next_t;
     }
 
-    // Re-register caller thread's handle if present in snapshot
-    if (me) {
-        for (int i = 0; i < snap->n_threads; i++) {
-            if (snap->threads[i].id == me->id) {
-                me->handle = snap->threads[i].handle;
-                me->prio = snap->threads[i].prio;
-                me->core = snap->threads[i].core;
-                me->mask = snap->threads[i].mask;
-                me->cancel = snap->threads[i].cancel;
-                if (!snap->threads[i].closed && me->handle >= 0x1001 && me->handle - 0x1000 < MAX_H) {
-                    g_h[me->handle - 0x1000].type = O_THREAD;
-                    g_h[me->handle - 0x1000].obj = me;
-                }
-                break;
-            }
+    // Re-register caller thread `me` adopting caller_snap's exact id/handle/attributes
+    if (me && caller_snap) {
+        int ci = (int)(caller_snap - snap->threads);
+        if (ci >= 0 && ci < snap->n_threads) matched_snap[ci] = 1;
+        me->id = caller_snap->id;
+        me->handle = caller_snap->handle;
+        me->entry = caller_snap->entry;
+        me->arg = caller_snap->arg;
+        me->stack_top = caller_snap->stack_top;
+        me->prio = caller_snap->prio;
+        me->core = caller_snap->core;
+        me->mask = caller_snap->mask;
+        me->cancel = caller_snap->cancel;
+        if (!caller_snap->closed && me->handle >= 0x1001 && me->handle - 0x1000 < MAX_H) {
+            g_h[me->handle - 0x1000].type = O_THREAD;
+            g_h[me->handle - 0x1000].obj = me;
         }
     }
 
-    // 3. Respawn any guest thread that exited after the snapshot was taken
+    // 3. Respawn any guest thread not matched to an existing thread (exited post-save or cold-boot!)
     thr_t *spawned[128]; int n_spawned = 0;
     for (int i = 0; i < snap->n_threads; i++) {
+        if (matched_snap[i]) continue;
         const dm_ss_thr_snap_t *s = &snap->threads[i];
-        if (s->mode == DM_SS_THR_CALLER || (me && s->id == me->id)) continue;
-        int found = 0;
-        for (thr_t *t = g_all; t; t = t->all) {
-            if (!t->exited && !t->host_owned && t->id == s->id) { found = 1; break; }
+        if (s == caller_snap || s->mode == DM_SS_THR_CALLER) continue;
+
+        if (s->mode == DM_SS_THR_EXITED) {
+            // Recreate exited-but-unclosed thread handle so WaitThread / WaitSynchronization / CloseHandle succeed
+            if (!s->closed && s->handle >= 0x1001 && s->handle - 0x1000 < MAX_H) {
+                thr_t *nt = calloc(1, sizeof *nt);
+                pthread_cond_init(&nt->cv, NULL);
+                pthread_cond_init(&nt->pcv, NULL);
+                nt->handle = s->handle; nt->id = s->id;
+                nt->entry = s->entry; nt->arg = s->arg; nt->stack_top = s->stack_top;
+                nt->prio = s->prio; nt->core = s->core; nt->mask = s->mask;
+                nt->started = s->started; nt->entered = s->entered;
+                nt->exited = 1; nt->closed = 0;
+                g_h[s->handle - 0x1000].type = O_THREAD;
+                g_h[s->handle - 0x1000].obj = nt;
+                nt->all = g_all; g_all = nt;
+            }
+            continue;
         }
-        if (found) continue;
 
         thr_t *nt = calloc(1, sizeof *nt);
         pthread_cond_init(&nt->cv, NULL);
@@ -1433,10 +1569,12 @@ int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
         nt->refs = 1;   // dropped on resume_world
         dm_ss_thr_snap_t *copy = malloc(sizeof *copy);
         *copy = *s;
+        ss_reloc_thr_snap(copy, saved_img_lo, saved_img_hi, img_delta);
         nt->ss_restore = copy;
         if (s->mode == DM_SS_THR_UNSTARTED) nt->ss_action = 4;
         else if (s->mode == DM_SS_THR_SVC_WAIT) nt->ss_action = 3;
         else nt->ss_action = 2;
+        nt->ss_wait_armed = (nt->ss_action == 3) ? 0 : 1;
         if (!s->closed && s->handle >= 0x1001 && s->handle - 0x1000 < MAX_H) {
             g_h[s->handle - 0x1000].type = O_THREAD;
             g_h[s->handle - 0x1000].obj = nt;
@@ -1451,6 +1589,7 @@ int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
         }
         pthread_attr_destroy(&a);
     }
+    free(matched_snap);
 
     // Wait for respawned threads to park at the barrier before resume_world releases everyone together
     for (int i = 0; i < n_spawned; i++) {
@@ -1465,8 +1604,48 @@ void dm_thr_ss_resume_world(void) {
     thr_t *me = pthread_getspecific(g_keythr);
     pthread_mutex_lock(&G);
     atomic_store(&g_ss_world_stopped, 0);
+
+    // Phase 1: Wake SVC_WAIT (3), UNSTARTED (4), and KILL (1) threads first so every
+    // restored waiter re-links into g_wait before any guest thread can signal/unlock it.
+    int n_waiters = 0;
     for (thr_t *t = g_all; t; ) {
         thr_t *next = t->all;
+        t->ss_woken_p1 = 0;
+        if (t != me && !t->host_owned && (t->ss_action == 1 || t->ss_action == 3 || t->ss_action == 4)) {
+            if (t->ss_action == 3) n_waiters++;
+            t->ss_woken_p1 = 1;
+            int had_ref = atomic_load(&t->pause_req) || t->ss_parked || t->ss_action;
+            atomic_store(&t->pause_req, 0);
+            atomic_fetch_and(&t->svc_state, ~2);
+            t->paused = 0;
+            pthread_cond_broadcast(&t->pcv);
+            pthread_cond_broadcast(&t->cv);
+            if (had_ref && t->refs > 0) thr_put(t);
+        }
+        t = next;
+    }
+
+    if (n_waiters > 0) {
+        uint64_t t0 = now_ns();
+        for (;;) {
+            int pending = 0;
+            for (thr_t *t = g_all; t; t = t->all) {
+                if (t == me || t->exited || t->host_owned) continue;
+                if (t->ss_woken_p1 && !t->ss_wait_armed) pending++;
+            }
+            if (!pending || now_ns() - t0 > 500000000ull) break;
+            struct timespec dl;
+            clock_gettime(CLOCK_REALTIME, &dl);
+            dl.tv_nsec += 500000;
+            if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&g_ss_cv, &G, &dl);
+        }
+    }
+
+    // Phase 2: Release all remaining guest threads (ss_action == 0 or 2).
+    for (thr_t *t = g_all; t; ) {
+        thr_t *next = t->all;
+        if (t->ss_woken_p1) { t->ss_woken_p1 = 0; t = next; continue; }
         if (t != me && !t->host_owned) {
             int had_ref = atomic_load(&t->pause_req) || t->ss_parked || t->ss_action;
             atomic_store(&t->pause_req, 0);

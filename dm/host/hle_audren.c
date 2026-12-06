@@ -47,6 +47,7 @@ HLE_FORCE("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22Au
 // ---------- rendering and output ----------
 static void *g_handle[2];                    // AudioRendererHandle (renderer object, client state)
 static _Atomic int g_open;
+static _Atomic int g_ss_paused, g_ss_in_exec;
 static void *g_render_tt;                    // the render thread (ThreadType from dm_guest_thread_spawn): Close joins it before the SDK tears the renderer down
 static int16_t g_frame[FRAME_MAX * 2]; static int g_frame_n;   // the latest frame (stereo int16)
 static _Atomic uint64_t g_frames, g_nonsilent;
@@ -69,10 +70,26 @@ static void render_main(void *arg) {
             if (!atomic_load(&g_open)) break;
         }
         if (!nfree) break;
+        if (atomic_load_explicit(&g_ss_paused, memory_order_acquire)) {
+            gbuf *b = free_list[--nfree];
+            memset(b->ptr, 0, 240 * 4);
+            b->size = 240 * 4;
+            if (!dm_pcmout_append(out, b)) free_list[nfree++] = b;
+            continue;
+        }
         const int16_t *src; int got;
         uint32_t h = atomic_load(&g_cq_head);
         if (h != atomic_load(&g_cq_tail)) { src = g_cq[h % CQ]; got = g_cq_n[h % CQ]; atomic_store(&g_cq_head, h + 1); }   // play queued catch-up output first
-        else { g_frame_n = 0; exec(g_handle[0], g_handle[1]); src = g_frame; got = g_frame_n; }   // SDK: generate commands → CPU processing (output taken in the host takeover) → signal the game's renderer event
+        else {
+            atomic_store_explicit(&g_ss_in_exec, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&g_ss_paused, memory_order_seq_cst)) {
+                atomic_store_explicit(&g_ss_in_exec, 0, memory_order_release);
+                got = 0; src = g_frame;
+            } else {
+                g_frame_n = 0; exec(g_handle[0], g_handle[1]); src = g_frame; got = g_frame_n;
+                atomic_store_explicit(&g_ss_in_exec, 0, memory_order_release);
+            }
+        }   // SDK: generate commands → CPU processing (output taken in the host takeover) → signal the game's renderer event
         int n = got ? got : 240;
         gbuf *b = free_list[--nfree];
         if (got) memcpy(b->ptr, src, (size_t)n * 4); else memset(b->ptr, 0, (size_t)n * 4);
@@ -80,6 +97,33 @@ static void render_main(void *arg) {
         if (!dm_pcmout_append(out, b)) free_list[nfree++] = b;
     }
     dm_pcmout_close(out);   // the output would otherwise keep its sound card callback or silent sink running and hold one of the AudioOut slots after the renderer closes
+}
+
+void dm_audren_ss_pause(int on) {
+    atomic_store_explicit(&g_ss_paused, on ? 1 : 0, memory_order_seq_cst);
+    if (on) {
+        while (atomic_load_explicit(&g_ss_in_exec, memory_order_acquire)) {
+            struct timespec ts = {0, 100000};
+            nanosleep(&ts, NULL);
+        }
+    }
+}
+
+void dm_audren_ss_save(uint64_t *h0, uint64_t *h1, int *open_out) {
+    if (h0) *h0 = (uint64_t)(uintptr_t)g_handle[0];
+    if (h1) *h1 = (uint64_t)(uintptr_t)g_handle[1];
+    if (open_out) *open_out = atomic_load(&g_open);
+}
+
+void dm_audren_ss_restore(uint64_t h0, uint64_t h1, int was_open) {
+    atomic_store(&g_cq_head, 0);
+    atomic_store(&g_cq_tail, 0);
+    g_handle[0] = (void *)(uintptr_t)h0;
+    g_handle[1] = (void *)(uintptr_t)h1;
+    if (was_open && !atomic_load(&g_open)) {
+        atomic_store(&g_open, 1);
+        g_render_tt = dm_guest_thread_spawn(render_main, NULL, 9, 0x10000);
+    }
 }
 
 HLE_FORCE("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm", "open the renderer (with event): CPU rendering + manual execution, the host starts a render thread",
