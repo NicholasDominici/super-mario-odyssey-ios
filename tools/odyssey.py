@@ -126,7 +126,7 @@ def main(argv=None) -> int:
             env.update(W=str(work / 'ipa'), PATCHED=str(prepared['patched']), ROMFS=str(prepared['romfs']),
                        MSL_IOS=str(shaders), FONT_PY=sys.executable, DM_ICON=str(source / 'icon.jpg'))
             subprocess.run(['bash', str(REPO / 'dm/ios/tools/build_ipa.sh'), str(output)], env=env, check=True)
-    print(f'Unsigned IPA: {output}\nNext: python tools/sign_install.py --help')
+    print(f'Unsigned IPA (AltStore / SideStore / Sideloadly ready): {output}\nInstall directly with AltStore, SideStore, Sideloadly, LiveContainer, or Xcode (python tools/sign_install.py --help)')
     return 0
 
 

@@ -159,6 +159,7 @@ int main(void) { @autoreleasepool {
         // Landscape: the overlay over the whole view. Portrait: the picture in the upper safe area, the controls below
         BOOL portrait=bounds[i].height>bounds[i].width;
         dm_split_layout expect=dm_split_make(bounds[i].width,bounds[i].height,(dm_split_insets){9,20,7,22},0,0,0,(dm_display_rect){0,0,0,0});
+        expect=dm_split_apply_folded(expect,!expect.separated && dm_split_is_duo_cover_landscape(bounds[i].width,bounds[i].height));
         assert(expect.separated==portrait && dm_split_equal(arranged,expect));
         dm_display_rect area=expect.picture;
         dm_display_geometry fit=dm_display_make(area.width,area.height,3,4.0/3);

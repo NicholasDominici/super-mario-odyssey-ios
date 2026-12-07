@@ -38,8 +38,8 @@ int main(void) {
     CHECK(dm_tc_make_layout(NAN,440,(dm_tc_insets){0}).unit==0);
     CHECK(dm_tc_make_layout(440,0,(dm_tc_insets){0}).unit==0);
     dm_tc_layout phone=dm_tc_make_layout(956,440,(dm_tc_insets){0,62,21,62});
-    CHECK(near(phone.left_stick.x,31+81*phone.unit));
-    CHECK(near(phone.left_stick.y,419-82*phone.unit));
+    CHECK(near(phone.left_stick.x,31+DM_TC_STICK_X*phone.unit));
+    CHECK(near(phone.left_stick.y,419-DM_TC_PAD_Y*phone.unit));
     CHECK(dm_tc_contains(phone.gear,(dm_tc_point){phone.gear.x,phone.gear.y}));
     // v7: the top row ignores the side insets (the Duo's sidebar on the right, the
     // Dynamic Island) and keeps the top inset; the corner controls are unchanged.

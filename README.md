@@ -26,13 +26,9 @@ have been tested in gameplay. [Installation](#install-it-yourself)
 - **PS5 DualSense support**, with independent handle haptics and adaptive trigger feedback for supported game events.
 - Optional **up to 120 displayed FPS** through frame interpolation on supported
   devices.
-- **Save States**: minimal floating bottom-strip screenshot overlay over the live game
-  (accessible from the in-game Settings menu on iPhone/iPad/Duo, `States → Save States…`
-  `⌘⇧L` on macOS, or `ZL + ZR + Minus` on any controller) with full gamepad navigation
-  (gameplay input locked while open; D-pad / Left Stick navigates cards, `A` resumes/saves,
-  hold `A` or press `X`/`Y` for Overwrite/Delete, `B` dismisses) and LZ4-compressed
-  in-place guest RAM, ARM64 thread/kernel/clock, Metal VRAM, and APFS `clonefile` save snapshots.
-- Private **iCloud save sync**, under your own developer team's container.
+- **Save States**: frosted-glass bottom dock over the live game (anchored to the top display in iPhone Duo DS Mode; accessible from the in-game Settings menu on iPhone/iPad/Duo, `States → Save States…` `⌘⇧L` on macOS, or `ZL + ZR + Minus` on any controller) with `Slot N` pills, gliding cyan-white focus ring, full gamepad navigation (gameplay input locked while open; D-pad / Left Stick navigates slots, `A` loads or saves, `X` quick-saves, `Y` or hold `A` opens Overwrite/Delete, `B` dismisses), a Siri-style liquid-refraction GPU load ripple, and LZ4-compressed guest RAM, ARM64 thread/kernel/clock, Metal VRAM, cold-boot restore, and APFS `clonefile` save snapshots.
+- **iPhone Duo DS-mode gamepad**: half-folded and portrait DS Mode splits the picture onto the upper display and the touch gamepad onto the lower half with edge-aligned controls matching the unfolded layout.
+- Private **iCloud save sync**, under your own developer team's container (optional; local saves in the Files app work out of the box on Free Apple IDs).
 
 ## Controls
 
@@ -167,19 +163,19 @@ Port source is MIT; see [LICENSE](LICENSE) and [source provenance](docs/PROVENAN
 This is an unofficial fan project. Super Mario Odyssey and its game content
 belong to Nintendo. The game and its assets are not covered by this source license.
 
+Related ports: [Tears of the Kingdom](https://github.com/NicholasDominici/totk-ios) · [Super Smash Bros. Ultimate](https://github.com/NicholasDominici/super-smash-bros-ultimate-ios) · [Ocarina of Time](https://github.com/NicholasDominici/oot-ios) · [nxnative](https://github.com/NicholasDominici/nxnative)
+
 ## Install it yourself
 
-You don't need Codex, Claude, or another AI assistant. You need an Apple Silicon
-Mac, **Xcode 27 or newer**, an iPhone/iPad on **iOS/iPadOS 26 or newer**, your own
-game files and keys, and a developer account capable of signing with
-**Increased Memory Limit**. The tested signing path uses a paid Apple Developer
-team. Free-account sideloading and lower-memory devices haven't been validated.
+You don't need Codex, Claude, or another AI assistant. You need an **Apple Silicon
+Mac**, **Xcode 27 or newer**, an iPhone/iPad on **iOS/iPadOS 26 or newer**, and your
+own game files and keys. **No JIT or jailbreak is required.**
+
 Allow about **40 GB free on the Mac** for game files, caches and packaging and
 **12 GB on the device** for installation headroom; actual requirements vary.
 
-1. **Prepare the Mac.** Install and open Xcode, accept its license, and sign in
-   under **Xcode → Settings → Apple Accounts**. Select that Xcode under
-   **Settings → Locations → Command Line Tools**. Install
+1. **Prepare the Mac.** Install and open Xcode, accept its license, and select it under
+   **Xcode → Settings → Locations → Command Line Tools**. Install
    [Homebrew](https://brew.sh/) if you don't already have it, then run:
 
    ```sh
@@ -207,46 +203,69 @@ Allow about **40 GB free on the Mac** for game files, caches and packaging and
    Only one game's files should be in the folder. Don't rename a different
    update to 1.4.1; its actual build will be checked.
 
-4. **Build your private IPA.** Replace the example paths below. Choose a bundle
-   ID you control and keep it for future updates. For the tested 4:3 iPad:
+4. **Build your private unsigned IPA.** Replace the example paths below. For the tested 4:3 iPad:
 
    ```sh
    python tools/odyssey.py \
      --nsp-dir "$HOME/Games/Odyssey" \
      --keys "$HOME/Games/Keys/prod.keys" \
      --preset ipad \
-     --bundle-id com.yourname.odyssey \
      --output "$HOME/Games/Odyssey-ipad-unsigned.ipa"
    ```
 
    For the tested iPhone 17 Pro Max layout, change `--preset ipad` to
-   `--preset iphone`. For a Duo, use `--preset duo`. Use a different output
-   filename for each preparation. The first build takes
-   longer because it prepares shaders. The last line prints the IPA's path.
-   That IPA contains your game files; keep it private.
+   `--preset iphone`. For an iPhone Duo, use `--preset duo`. Pass `--bundle-id com.yourname.odyssey`
+   if you plan to sign directly with Xcode (AltStore / SideStore / Sideloadly replace the bundle ID
+   automatically). The first build takes longer because it prepares shaders. The unsigned IPA contains
+   your game files; keep it private.
 
-5. **Connect and prepare the device.** Connect it by USB, unlock it and tap
-   **Trust**. Enable **Settings → Privacy & Security → Developer Mode**, then
-   restart if prompted. Run `xcrun devicectl list devices` in Terminal and copy
-   your device's identifier. Find your Team ID in your Apple Developer account's
-   Membership details. [Signing help](docs/INSTALL.md) covers common errors.
+5. **Install on your iPhone or iPad.** Choose whichever sideloading tool you prefer:
 
-6. **Sign and install.** Replace `YOUR_TEAM_ID`, `YOUR_DEVICE_ID` and the IPA path:
+   ### Option A: AltStore, SideStore, Sideloadly, or LiveContainer (Recommended)
 
-   ```sh
-   python tools/sign_install.py \
-     --ipa "$HOME/Games/Odyssey-ipad-unsigned.ipa" \
-     --team YOUR_TEAM_ID \
-     --device YOUR_DEVICE_ID \
-     --install
-   ```
+   The unsigned IPA is packaged specifically for community sideloaders — no stale
+   `_CodeSignature` or `embedded.mobileprovision`, Files app save sharing enabled, and
+   `com.apple.developer.kernel.increased-memory-limit` embedded in the executable's ad-hoc
+   signature so re-signing tools carry it forward automatically:
 
-   Xcode obtains a development profile for that device, the helper checks its
-   memory entitlement, and then signs and installs the game. If Xcode reports a
-   missing capability, follow [the profile setup steps](docs/INSTALL.md#profile-setup)
-   and rerun using `--profile`. A signed IPA is also saved next to the unsigned one.
-   Merely tapping an IPA in Files doesn't install it; development builds run only
-   on devices allowed by their profile, and must be renewed when signing expires.
+   - **[Sideloadly](https://sideloadly.io/)** *(recommended over USB for multi-GB IPAs)*:
+     connect your iPhone/iPad via USB, drag `Odyssey-ipad-unsigned.ipa` into Sideloadly,
+     enter your Apple ID, and click **Start**.
+   - **[AltStore](https://altstore.io/) / [SideStore](https://sidestore.io/)**:
+     transfer `Odyssey-ipad-unsigned.ipa` to your device (AirDrop or Files), tap **+** in
+     AltStore/SideStore, and select the IPA. Keep the device plugged in / awake while installing.
+   - **[LiveContainer](https://github.com/LiveContainer/LiveContainer)**:
+     import the unsigned IPA directly into LiveContainer; no JIT is required.
+
+   > **Free Apple ID vs. Paid Apple Developer account:** Free Apple IDs work out of the box
+   > with local saves in `Documents/save` (CloudKit safely stays off so it never crashes on boot),
+   > and re-sign every 7 days. A **Paid Apple Developer account** preserves the
+   > **Increased Memory Limit** entitlement (strongly recommended for heavier devices/stages),
+   > signs for 1 year, and unlocks optional private iCloud save sync.
+
+   ### Option B: Direct Xcode signing & USB install (`tools/sign_install.py`)
+
+   If you have an Apple account signed into **Xcode → Settings → Apple Accounts**, you can
+   sign and install straight over USB:
+
+   1. Connect your device by USB, unlock it, tap **Trust**, and enable
+      **Settings → Privacy & Security → Developer Mode**.
+   2. Run `xcrun devicectl list devices` in Terminal and copy your device's identifier.
+      Find your Team ID in your Apple Developer account's Membership details.
+   3. Sign and install (replace `YOUR_TEAM_ID`, `YOUR_DEVICE_ID`, and the IPA path):
+
+      ```sh
+      python tools/sign_install.py \
+        --ipa "$HOME/Games/Odyssey-ipad-unsigned.ipa" \
+        --team YOUR_TEAM_ID \
+        --device YOUR_DEVICE_ID \
+        --install
+      ```
+
+   Xcode obtains a development profile, verifies **Increased Memory Limit**, and signs and
+   installs the game. If Xcode reports a missing capability, follow
+   [the profile setup steps](docs/INSTALL.md#profile-setup) and rerun using `--profile`.
+   [Signing help](docs/INSTALL.md) covers common errors.
 
 7. **Open Super Mario Odyssey and play.** Pair your controller, choose Start or
    Continue, and test movement, sound and a few jumps. When updating later, make

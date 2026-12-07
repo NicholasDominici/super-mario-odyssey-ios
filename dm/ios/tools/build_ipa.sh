@@ -7,6 +7,8 @@
 #   The app name is the game name in the base NSP's control data ($W/data/v0/control.nacp, else the one next to the RomFS), the app version is the display version in the packed game's control data (the one next to the RomFS:
 #   nx_extract saves the update's there when an update is packed, else the base game's), the bundle ID is org.nxnative.<base game title ID in lowercase> (DM_DISPLAY_NAME / DM_APP_VERSION / DM_BUNDLE_ID override them);
 #   DM_SHOW_FPS=1 turns the frame-rate counter on (DMShowFPS in Info.plist; DM_SHOW_FPS in the app's Documents/env.txt overrides it on the phone);
+#   DM_ENTITLEMENTS=<plist> sets the unsigned IPA's ad-hoc executable entitlements (default: Increased Memory Limit so AltStore / SideStore / Sideloadly preserve it on re-sign; empty string = none);
+#   DM_EXTENDED_VA=1 adds com.apple.developer.kernel.extended-virtual-addressing to the default ad-hoc entitlements (for paid developer accounts);
 #   the IPA name, code modules, RomFS marker and shader tables come from the game profile
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -99,6 +101,24 @@ with open(sys.argv[1], 'wb') as f:
 PYMETA
 fi
 rm -rf "$APP/msl" "$O/Payload" "$O/out.ipa"   # (the last two: what the copy-and-zip packing left behind)
+# Ad-hoc sign only the Mach-O executable with Increased Memory Limit so sideloaders
+# (AltStore, SideStore, Sideloadly, LiveContainer) preserve it when re-signing the IPA.
+if [ "${DM_ENTITLEMENTS-default}" != "" ]; then
+  ENT="$O/DmIOS.entitlements"
+  if [ -n "${DM_ENTITLEMENTS:-}" ]; then
+    [ -f "$DM_ENTITLEMENTS" ] || die "DM_ENTITLEMENTS not found: $DM_ENTITLEMENTS"
+    cp "$DM_ENTITLEMENTS" "$ENT" || die "copy DM_ENTITLEMENTS"
+  elif [ "${DM_EXTENDED_VA:-0}" = 1 ]; then
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>com.apple.developer.kernel.increased-memory-limit</key><true/><key>com.apple.developer.kernel.extended-virtual-addressing</key><true/></dict></plist>\n' > "$ENT" || die "entitlements"
+  else
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>com.apple.developer.kernel.increased-memory-limit</key><true/></dict></plist>\n' > "$ENT" || die "entitlements"
+  fi
+  EXE="$APP/DmIOS"
+  xattr -cr "$EXE" 2>/dev/null || true
+  codesign --force --sign - --entitlements "$ENT" "$EXE" || die "ad-hoc entitlements signature"
+  codesign -d --entitlements - "$EXE" >/dev/null 2>&1 || die "ad-hoc executable signature has no entitlements"
+  t "embedded ad-hoc entitlements in DmIOS for AltStore / SideStore / Sideloadly"
+fi
 P=Payload/DmIOS.app; MAPS=("$P=$APP" "$P/msl/$MSLDIR=$MSL_IOS/$MSLDIR")
 if [ -n "$AOC" ] && [ -d "$AOC" ]; then MAPS+=("$P/aoc=$AOC"); t "add-on content: $(ls "$AOC" | tr '\n' ' ')"; fi
 MAPS+=("$P/romfs=$ROMFS")

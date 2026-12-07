@@ -49,8 +49,14 @@ static BOOL sameDigest(NSString *a, NSString *b) { return a == b || [a isEqual:b
         [NSFileManager.defaultManager createDirectoryAtPath:_directory withIntermediateDirectories:YES attributes:nil error:nil];
         _state=[[NSDictionary dictionaryWithContentsOfFile:[_directory stringByAppendingPathComponent:@"state.plist"]] mutableCopy] ?: [NSMutableDictionary new];
         if ([self.class enabled]) {
-            _container=[CKContainer containerWithIdentifier:@DM_GAME_CLOUD_CONTAINER];
-            _database=_container.privateCloudDatabase;
+            @try {
+                _container=[CKContainer containerWithIdentifier:@DM_GAME_CLOUD_CONTAINER];
+                _database=_container.privateCloudDatabase;
+            } @catch (NSException *ex) {
+                _container=nil;
+                _database=nil;
+                fprintf(stderr,"[cloud-save] disabled (no iCloud entitlement): %s\n",ex.reason.UTF8String ?: "unavailable");
+            }
         }
     } return self;
 }
@@ -88,6 +94,10 @@ static BOOL sameDigest(NSString *a, NSString *b) { return a == b || [a isEqual:b
     return [[CKRecordID alloc] initWithRecordName:[NSString stringWithFormat:@"%s-save-format-1",DM_GAME_ID]];
 }
 - (BOOL)checkAccount:(NSError **)error {
+    if (!self.container || !self.database) {
+        if (error) *error = cloudError(@"iCloud save sync is unavailable in this build; local progress is safe.");
+        return NO;
+    }
     // Finish a confirmed acknowledgement before reconciling a newer commit.
     // Keeping the old base until this succeeds avoids a false durable success;
     // retrying this candidate also avoids treating our own upload as divergence.
