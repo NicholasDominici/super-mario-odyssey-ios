@@ -367,10 +367,27 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
 
 @end
 
+#pragma mark - Pass-Through Root View (lets DS Mode & touch gamepad stay interactive beneath the dock)
+
+@interface DmSaveStatesPassThroughView : UIView
+@property (nonatomic, copy) BOOL (^shouldPassThroughPoint)(CGPoint point);
+@end
+
+@implementation DmSaveStatesPassThroughView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.shouldPassThroughPoint && self.shouldPassThroughPoint(point)) {
+        return nil;
+    }
+    return [super hitTest:point withEvent:event];
+}
+@end
+
 #pragma mark - Overlay View Controller
 
 @interface DmSaveStatesOverlayVC : UIViewController
 - (instancetype)initWithOpenedByGamepad:(BOOL)byGamepad;
+- (void)presentInParentViewController:(UIViewController *)parent;
+- (void)dismissOverlay;
 @end
 
 @implementation DmSaveStatesOverlayVC {
@@ -404,6 +421,7 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     NSString *_bannerText;
     BOOL _bannerError;
     BOOL _didAnimateIn;
+    BOOL _dismissing;
 
     // Gamepad navigation & inline action pill state
     BOOL _openedByGamepad;
@@ -457,15 +475,39 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     return btn;
 }
 
+- (void)loadView {
+    DmSaveStatesPassThroughView *root = [[DmSaveStatesPassThroughView alloc] initWithFrame:CGRectZero];
+    root.backgroundColor = UIColor.clearColor;
+    __weak DmSaveStatesOverlayVC *weakSelf = self;
+    root.shouldPassThroughPoint = ^BOOL(CGPoint pt) {
+        DmSaveStatesOverlayVC *s = weakSelf;
+        if (!s) return YES;
+        if (CGRectContainsPoint(s->_dockWrap.frame, pt)) return NO;
+        if (!s->_actionPillWrap.hidden && CGRectContainsPoint(s->_actionPillWrap.frame, pt)) return NO;
+        CGRect b = s.view.bounds;
+        CGRect gameRect = [s gameViewportRectInView:s.view];
+        BOOL isSplitDSMode = (CGRectGetMaxY(gameRect) < b.size.height - 60.0);
+        if (isSplitDSMode) {
+            // Pass all touches on the bottom-half DS Mode touch gamepad straight through!
+            return pt.y >= CGRectGetMaxY(gameRect);
+        }
+        // In full-screen landscape/portrait, let the left/right touch-control side bands pass through too.
+        BOOL inTouchSideBand = (pt.y >= b.size.height * 0.36) &&
+                               (pt.x < b.size.width * 0.26 || pt.x > b.size.width * 0.74);
+        return inTouchSideBand;
+    };
+    self.view = root;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.clearColor;
 
-    // Tap anywhere outside the floating dock to dismiss (or close action pill first)
+    // Tap anywhere inside the live game viewport outside the floating dock to dismiss (or close action pill first)
     _dismissArea = [[UIView alloc] initWithFrame:self.view.bounds];
-    _dismissArea.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _dismissArea.backgroundColor = [UIColor colorWithWhite:0 alpha:0.001];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleBackgroundTap)];
+    tap.cancelsTouchesInView = NO;
     [_dismissArea addGestureRecognizer:tap];
     [self.view addSubview:_dismissArea];
 
@@ -598,7 +640,7 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     [self.view addSubview:_actionPillWrap];
 
     [self reloadSlots];
-    if (_openedByGamepad && _cards.count > 0) {
+    if (_cards.count > 0) {
         _focusIdx = 0;
         [self syncFocusUIAnimated:NO];
     }
@@ -648,15 +690,41 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
     }
 }
 
+- (void)presentInParentViewController:(UIViewController *)parent {
+    if (!parent || self.parentViewController) return;
+    [parent addChildViewController:self];
+    self.view.frame = parent.view.bounds;
+    self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [parent.view addSubview:self.view];
+    [self didMoveToParentViewController:parent];
+    [self.view layoutIfNeeded];
+}
+
 - (void)dismissOverlay {
+    if (_dismissing) return;
+    _dismissing = YES;
     [self stopGamepad];
-    [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
-        self->_dockWrap.alpha = 0.0;
-        self->_dockWrap.transform = CGAffineTransformMakeTranslation(0, 22.0);
-        self->_fadeView.alpha = 0.0;
-        self->_actionPillWrap.alpha = 0.0;
-    } completion:nil];
-    [self dismissViewControllerAnimated:YES completion:nil];
+    if (self.parentViewController) {
+        [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+            self->_dockWrap.alpha = 0.0;
+            self->_dockWrap.transform = CGAffineTransformMakeTranslation(0, 22.0);
+            self->_fadeView.alpha = 0.0;
+            self->_actionPillWrap.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            [self willMoveToParentViewController:nil];
+            [self.view removeFromSuperview];
+            [self removeFromParentViewController];
+        }];
+    } else if (self.presentingViewController) {
+        [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+            self->_dockWrap.alpha = 0.0;
+            self->_dockWrap.transform = CGAffineTransformMakeTranslation(0, 22.0);
+            self->_fadeView.alpha = 0.0;
+            self->_actionPillWrap.alpha = 0.0;
+        } completion:nil];
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
 }
 
 - (void)headerSaveTapped {
@@ -1052,6 +1120,7 @@ static NSString *dm_ss_relative_time(uint64_t ts) {
 
     UIEdgeInsets safe = self.view.safeAreaInsets;
     CGRect gameRect = [self gameViewportRectInView:self.view];
+    _dismissArea.frame = gameRect;
 
     // Determine horizontal bounds inside the live game viewport
     CGFloat horizMargin = gameRect.size.width > 500.0 ? 22.0 : 12.0;
@@ -1430,9 +1499,11 @@ static __weak DmSaveStatesOverlayVC *g_ss_presented_vc = nil;
 
 static void dm_savestates_present_internal(UIViewController *vc, BOOL byGamepad) {
     if (!vc || vc.presentedViewController) return;
+    DmSaveStatesOverlayVC *existing = g_ss_presented_vc;
+    if (existing && (existing.parentViewController || existing.presentingViewController)) return;
     DmSaveStatesOverlayVC *overlay = [[DmSaveStatesOverlayVC alloc] initWithOpenedByGamepad:byGamepad];
     g_ss_presented_vc = overlay;
-    [vc presentViewController:overlay animated:YES completion:nil];
+    [overlay presentInParentViewController:vc];
 }
 
 void dm_savestates_present_vc(void *hostVC, const char *title) {
@@ -1450,7 +1521,7 @@ void dm_savestates_toggle_vc(void *hostVC, const char *title) {
     if (!vc) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         DmSaveStatesOverlayVC *active = g_ss_presented_vc;
-        if (active && active.presentingViewController) {
+        if (active && (active.parentViewController || active.presentingViewController)) {
             g_ss_presented_vc = nil;
             [active dismissOverlay];
         } else {
